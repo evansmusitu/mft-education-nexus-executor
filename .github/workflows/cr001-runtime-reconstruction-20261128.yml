@@ -11,6 +11,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         role: [rust, chromium]
     env:
@@ -54,6 +55,7 @@ jobs:
           NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
         run: |
           $ErrorActionPreference='Stop'
+          $stage='initialization'
           try {
             $root=Join-Path $env:RUNNER_TEMP 'cr001-runtime'
             $out=Join-Path $root 'out'
@@ -66,18 +68,24 @@ jobs:
               $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($p))
               $body=@{message="evidence: runtime candidate $id";branch=$env:EVIDENCE_BRANCH;content=$data}|ConvertTo-Json -Compress
               $uri="$base/$([IO.Path]::GetFileName($p))"
-              $null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body
+              for($attempt=1;$attempt -le 5;$attempt++) {
+                try {$null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body;break}
+                catch {if($attempt -eq 5){throw};Start-Sleep -Seconds (2*$attempt)}
+              }
               $r=Invoke-RestMethod -Uri "${uri}?ref=$env:EVIDENCE_BRANCH" -Headers $h
               if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Private receipt mismatch'}
             }
             $receipt=Join-Path $out 'receipt.json'
+            $stage='receipt'
             SavePrivate $receipt
+            $stage='log-retention'
             foreach($f in Get-ChildItem -LiteralPath $out -File | Where-Object {$_.Extension -eq '.log' -or $_.Name -in @('file-manifest.json','browser.lock','channel.toml','channel.toml.sha256')}) {
               if($f.Length -le 900000){SavePrivate $f.FullName}
             }
             $r=Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
             if($r.passed -ne $true){Write-Host 'CANDIDATE_HOLD_RETAINED';exit 2}
             # Keep candidate binaries in a PRIVATE draft release, never publish or replace old assets.
+            $stage='private-repository-check'
             $repo=Invoke-RestMethod -Uri $api -Headers $h
             if($repo.private -ne $true){throw 'Private repository boundary mismatch'}
             $file=Join-Path $out 'candidate.zip'
@@ -85,16 +93,20 @@ jobs:
             if($digest -ne $r.candidate_sha256){throw 'Candidate digest mismatch'}
             $tag="cr001-unapproved-runtime-$id"
             $body=@{tag_name=$tag;target_commitish=$env:SOURCE_COMMIT;name="CR001 unapproved $id";body='Private engineering candidate only. No production approval, no historical lock replacement.';draft=$true;prerelease=$true}|ConvertTo-Json -Compress
+            $stage='draft-release'
             $release=Invoke-RestMethod -Uri "$api/releases" -Method Post -Headers $h -ContentType 'application/json' -Body $body
             if($release.draft -ne $true){throw 'Draft boundary failure'}
             $upload=$release.upload_url.Split('{')[0]+'?name='+$env:ROLE+'-candidate.zip'
+            $stage='asset-upload'
             $asset=Invoke-RestMethod -Uri $upload -Method Post -Headers $h -ContentType 'application/zip' -InFile $file -TimeoutSec 600
             if($asset.digest -ne "sha256:$digest" -or $asset.size -ne $r.candidate_bytes){throw 'Remote asset metadata mismatch'}
+            $stage='asset-download-readback'
             $back=Join-Path $root 'downloaded.zip'
             $dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
             Invoke-WebRequest -Uri "$api/releases/assets/$($asset.id)" -Headers $dh -OutFile $back -TimeoutSec 600
             if((Get-FileHash -LiteralPath $back -Algorithm SHA256).Hash.ToLowerInvariant() -ne $digest -or (Get-Item -LiteralPath $back).Length -ne $asset.size){throw 'Private release readback mismatch'}
             @{release_id=$release.id;asset_id=$asset.id;draft=$true;private=$true;sha256=$digest;bytes=$asset.size;readback_matched=$true;historical_archive_recovered=$r.historical_archive_recovered;approved=$false} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'retention.json')
+            $stage='retention-receipt'
             SavePrivate (Join-Path $out 'retention.json')
             Write-Host 'PRIVATE_RUNTIME_CANDIDATE_RETAINED_NO_ADMISSION_CREDIT'
-          } catch {Write-Host 'PRIVATE_RUNTIME_RETENTION_HOLD';exit 2}
+          } catch {Write-Host ('PRIVATE_RUNTIME_RETENTION_HOLD_STAGE_'+$stage);exit 2}
