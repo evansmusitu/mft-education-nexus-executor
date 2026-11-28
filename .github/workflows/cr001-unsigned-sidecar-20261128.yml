@@ -1,0 +1,103 @@
+name: CR001 original source unsigned sidecar engineering build
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-unsigned-sidecar-20261128.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  sidecar:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    steps:
+      - name: Acquire only retained private source and Python payload
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-sidecar'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          try {
+            $base="$api/contents/staging/evidence/cr001-python-hosted"
+            $r=Invoke-RestMethod -Uri "$base/qualify_canonical_sidecar.py?ref=02b8b22380ff7ffc8662d58b746dda46a9ece344" -Headers $h
+            if($r.sha -ne '58c7caa2616169d704215dd5ec0d139435606648'){throw 'Code blob mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'sidecar.py'),[Convert]::FromBase64String($r.content))
+            $parts=@('2fe214a713e977eeffb5ce37180775aeb2716de4','4b2268585f438696fc54303cf3039a0a6af4dff3','c30b9d51aae86c527e7cbd9086971c5b6a2a9784')
+            $b=[Text.StringBuilder]::new()
+            for($i=1;$i -le 3;$i++){
+              $r=Invoke-RestMethod -Uri "$base/canonical-sidecar-source.part$i.b64?ref=5f2b5b2e9e555b6bebf358d35943533cc14e4ea1" -Headers $h
+              if($r.sha -ne $parts[$i-1]){throw 'Source part blob mismatch'}
+              $null=$b.Append([Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r.content)).Trim())
+            }
+            $p=Join-Path $root 'source.zip'
+            [IO.File]::WriteAllBytes($p,[Convert]::FromBase64String($b.ToString()))
+            if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne '0f8149147dc276597c70dcc7b0fc67c7e7122a9f3d58fd8e2d3077b4a457b7bd'){throw 'Source digest mismatch'}
+            $dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+            $p=Join-Path $root 'python.zip'
+            Invoke-WebRequest -Uri "$api/releases/assets/805819054" -Headers $dh -OutFile $p -TimeoutSec 600
+            if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'ab6b17d6aeb37099a2f156676ea1b7b9bf93b57a8fe6a909d7e8ca032eaac554' -or (Get-Item -LiteralPath $p).Length -ne 380804448){throw 'Python payload mismatch'}
+            Write-Host 'EXACT_SOURCE_AND_PYTHON_INPUTS_VERIFIED'
+          } catch {Write-Host 'SIDECAR_INPUT_HOLD';exit 2}
+      - name: Build exact canonical unsigned sidecar using offline wheel closure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-sidecar'
+          $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          & $py -I (Join-Path $root 'sidecar.py') $root *> (Join-Path $root 'runner.log')
+          Set-Content -LiteralPath (Join-Path $root 'exit.txt') -Value $LASTEXITCODE
+          Write-Host 'CANONICAL_SIDECAR_DIAGNOSTIC_EXECUTED'
+          exit 0
+      - name: Retain evidence and successful unsigned engineering binary privately
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $stage='receipt'
+          try {
+            $root=Join-Path $env:RUNNER_TEMP 'cr001-sidecar'
+            $out=Join-Path $root 'out'
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $base="$api/contents/staging/evidence/cr001-python-hosted/sidecar/$id"
+            function SavePrivate($p){
+              if((Get-Item -LiteralPath $p).Length -gt 900000){throw 'Receipt size limit'}
+              $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($p))
+              $body=@{message="evidence: unsigned sidecar $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+              $uri="$base/$([IO.Path]::GetFileName($p))"
+              for($i=1;$i -le 5;$i++){try{$null=Invoke-RestMethod -Uri $uri -Method Put -Headers $h -ContentType 'application/json' -Body $body;break}catch{if($i -eq 5){throw};Start-Sleep -Seconds (2*$i)}}
+              $r=Invoke-RestMethod -Uri "${uri}?ref=cr001-python-hosted-evidence-20261128" -Headers $h
+              if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Readback mismatch'}
+            }
+            SavePrivate (Join-Path $out 'receipt.json')
+            foreach($f in Get-ChildItem -LiteralPath $out -File|Where-Object {$_.Name -ne 'receipt.json' -and $_.Length -le 900000}){SavePrivate $f.FullName}
+            $j=Get-Content -LiteralPath (Join-Path $out 'receipt.json') -Raw|ConvertFrom-Json
+            if($j.passed -ne $true){exit 2}
+            $stage='private-boundary'
+            if((Invoke-RestMethod -Uri $api -Headers $h).private -ne $true){throw 'Repository not private'}
+            $file=Join-Path $root 'sidecar-build/dist/mft-nexus-core.exe'
+            if((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $j.sidecar_sha256){throw 'Sidecar hash mismatch'}
+            $stage='draft'
+            $body=@{tag_name="cr001-unsigned-sidecar-$id";target_commitish='02b8b22380ff7ffc8662d58b746dda46a9ece344';name="CR001 unsigned engineering sidecar $id";body='Unsigned engineering candidate; not for production or distribution.';draft=$true;prerelease=$true}|ConvertTo-Json -Compress
+            $rel=Invoke-RestMethod -Uri "$api/releases" -Method Post -Headers $h -ContentType 'application/json' -Body $body
+            if($rel.draft -ne $true){throw 'Draft boundary'}
+            $stage='upload'
+            $upload=$rel.upload_url.Split('{')[0]+'?name=mft-nexus-core.exe'
+            $a=Invoke-RestMethod -Uri $upload -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile $file -TimeoutSec 600
+            if($a.digest -ne "sha256:$($j.sidecar_sha256)" -or $a.size -ne $j.sidecar_bytes){throw 'Metadata mismatch'}
+            $stage='asset-readback'
+            $dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+            $back=Join-Path $root 'readback.exe'
+            Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $dh -OutFile $back -TimeoutSec 600
+            if((Get-FileHash -LiteralPath $back -Algorithm SHA256).Hash.ToLowerInvariant() -ne $j.sidecar_sha256){throw 'Binary readback mismatch'}
+            @{private=$true;draft=$true;release_id=$rel.id;asset_id=$a.id;sha256=$j.sidecar_sha256;bytes=$a.size;readback_matched=$true;signed=$false;approved=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $out 'retention.json')
+            SavePrivate (Join-Path $out 'retention.json')
+            Write-Host 'UNSIGNED_ENGINEERING_SIDECAR_RETAINED'
+          } catch {Write-Host ('SIDECAR_HOLD_STAGE_'+$stage);exit 2}
