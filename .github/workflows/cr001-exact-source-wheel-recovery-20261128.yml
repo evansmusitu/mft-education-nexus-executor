@@ -1,0 +1,74 @@
+name: CR001 exact historical source wheel recovery
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-exact-source-wheel-recovery-20261128.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  recover:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      SOURCE_REPO: evansmusitu/mft-education-nexus-a10-staging2
+      SOURCE_COMMIT: 14aaac19b0128535c34ac3a51cdde75b2e457201
+      EVIDENCE_BRANCH: cr001-python-hosted-evidence-20261128
+      SOURCE_BLOB: 9593f3a4349ea616bac91f73ac26bd4b846b3c61
+    steps:
+      - name: Retrieve private reconstruction code
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try {
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $root=Join-Path $env:RUNNER_TEMP 'cr001-recovery'
+            New-Item -ItemType Directory -Path $root | Out-Null
+            $r=Invoke-RestMethod -Uri "https://api.github.com/repos/$env:SOURCE_REPO/contents/staging/evidence/cr001-python-hosted/recover_source_wheels.py?ref=$env:SOURCE_COMMIT" -Headers $h
+            if ($r.sha -ne $env:SOURCE_BLOB) {throw 'Source blob mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'recover.py'),[Convert]::FromBase64String($r.content))
+            Write-Host 'PRIVATE_RECOVERY_SOURCE_VERIFIED'
+          } catch {Write-Host 'PRIVATE_SOURCE_HOLD';exit 2}
+      - name: Execute bounded exact wheel reconstruction
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-recovery'
+          $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          if (-not(Test-Path -LiteralPath $py)) {throw 'Exact Python missing'}
+          $identity=& $py -I -c "import platform;print(platform.python_version(),platform.machine())"
+          if($LASTEXITCODE -ne 0 -or $identity -ne '3.12.10 AMD64'){throw 'Wrong runtime'}
+          & $py -I (Join-Path $root 'recover.py') (Join-Path $root 'out') *> (Join-Path $root 'recovery.log')
+          $rc=$LASTEXITCODE
+          Set-Content -LiteralPath (Join-Path $root 'exit.txt') -Value $rc
+          Write-Host 'BOUNDED_RECOVERY_ATTEMPT_COMPLETE'
+      - name: Privately retain exact matches and report
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try {
+            $root=Join-Path $env:RUNNER_TEMP 'cr001-recovery'
+            $out=Join-Path $root 'out'
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $base="https://api.github.com/repos/$env:SOURCE_REPO/contents/staging/evidence/cr001-python-hosted/recovery/$id"
+            $files=@(Get-ChildItem -LiteralPath $out -File | Where-Object {$_.Name -eq 'recovery.json' -or $_.Name -like 'recovered-*.whl' -or $_.Extension -eq '.log'})
+            if(-not($files.Name -contains 'recovery.json')){throw 'No receipt'}
+            foreach($f in $files) {
+              if($f.Length -gt 500000){throw 'Receipt size bound'}
+              $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+              $body=@{message="evidence: bounded wheel recovery $id";branch=$env:EVIDENCE_BRANCH;content=$data}|ConvertTo-Json -Compress
+              $uri="$base/$($f.Name)"
+              $null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body
+              $r=Invoke-RestMethod -Uri "${uri}?ref=$env:EVIDENCE_BRANCH" -Headers $h
+              if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Private readback mismatch'}
+            }
+            Write-Host 'PRIVATE_RECOVERY_EVIDENCE_RETAINED'
+            if((Get-Content -LiteralPath (Join-Path $root 'exit.txt') -Raw).Trim() -ne '0'){exit 2}
+            Write-Host 'BOTH_EXACT_WHEELS_RECOVERED_PENDING_AUTHORITY_READBACK'
+          } catch {Write-Host 'RECOVERY_RETENTION_HOLD';exit 2}
