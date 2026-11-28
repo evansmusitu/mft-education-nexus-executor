@@ -1,0 +1,142 @@
+name: CR001 private Python qualification on free standard Windows
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-private-python-qualification-20261128.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: cr001-private-python-qualification
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    env:
+      SOURCE_REPO: evansmusitu/mft-education-nexus-a10-staging2
+      SOURCE_COMMIT: 31bbad72bd426f59a10b2d03756034eb0beeb228
+      EVIDENCE_BRANCH: cr001-python-hosted-evidence-20261128
+      KIT_BLOB: c85aef0577e1f927651c418ac6751d2a5197b1dd
+      KIT_SHA256: ec524f9dac5814381823dcb5c4acc2fdccec64d90799943e9db2b5aa9a28acc2
+      KIT_PATH: staging/evidence/cr001-python-hosted/MFT_CR001_PYTHON_QUALIFICATION_KIT.zip.b64
+    steps:
+      - name: Verify private kit and private receipt write route
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_SOURCE_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            if (-not $env:NEXUS_SOURCE_TOKEN) { throw 'No source credential' }
+            $h = @{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN"; Accept='application/vnd.github+json'; 'X-GitHub-Api-Version'='2022-11-28'}
+            $api = "https://api.github.com/repos/$env:SOURCE_REPO/contents"
+            $root = Join-Path $env:RUNNER_TEMP 'cr001-private'
+            New-Item -ItemType Directory -Path $root | Out-Null
+            $r = Invoke-RestMethod -Uri "$api/$($env:KIT_PATH)?ref=$env:SOURCE_COMMIT" -Headers $h
+            if ($r.sha -ne $env:KIT_BLOB -or $r.encoding -ne 'base64') { throw 'Private kit blob mismatch' }
+            $encoded = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r.content))
+            $kit = Join-Path $root 'kit.zip'
+            [IO.File]::WriteAllBytes($kit,[Convert]::FromBase64String($encoded))
+            if ((Get-Item -LiteralPath $kit).Length -ne 17804 -or (Get-FileHash -LiteralPath $kit -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:KIT_SHA256) { throw 'Kit identity mismatch' }
+            Expand-Archive -LiteralPath $kit -DestinationPath (Join-Path $root 'kit')
+            $manifest = @(Get-Content -LiteralPath (Join-Path $root 'kit/SHA256SUMS.txt') | Where-Object { $_.Trim() })
+            if ($manifest.Count -ne 7) { throw 'Kit manifest cardinality mismatch' }
+            foreach ($line in $manifest) {
+              if ($line -notmatch '^([a-f0-9]{64})  ([A-Za-z0-9_.-]+)$') { throw 'Manifest format mismatch' }
+              $expected = $Matches[1]; $file = Join-Path $root ('kit/' + $Matches[2])
+              if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Kit member hash mismatch' }
+            }
+            # Fail before expensive work if private evidence cannot be retained. No public artifacts.
+            $id = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $marker = @{run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT; workflow_commit=$env:GITHUB_SHA; kit_sha256=$env:KIT_SHA256; private_transport_only=$true; admission_credit_awarded=$false} | ConvertTo-Json -Compress
+            $body = @{message="evidence: hosted qualification transport $id";branch=$env:EVIDENCE_BRANCH;content=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($marker))} | ConvertTo-Json -Compress
+            $null = Invoke-RestMethod -Method Put -Uri "$api/staging/evidence/cr001-python-hosted/runs/$id/transport.json" -Headers $h -ContentType 'application/json' -Body $body
+            Write-Host 'PRIVATE_KIT_HASH_AND_RECEIPT_ROUTE_PASS'
+          } catch {
+            # Do not print the remote API response or private data.
+            Write-Host 'PRIVATE_TRANSPORT_HOLD'
+            exit 2
+          }
+      - name: Acquire and exercise exact locked Python substrate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $root = Join-Path $env:RUNNER_TEMP 'cr001-private'
+          $output = Join-Path $root 'evidence'
+          $status = @{run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT;workflow_commit=$env:GITHUB_SHA;kit_sha256=$env:KIT_SHA256;runner_os=$env:RUNNER_OS;runner_arch=$env:RUNNER_ARCH;production_authorized=$false;admission_credit_awarded=$false;status='HOLD';runner_exit=2}
+          try {
+            if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Invalid runner architecture' }
+            $py = $null
+            if ($env:RUNNER_TOOL_CACHE) {
+              $p = Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+              if (Test-Path -LiteralPath $p -PathType Leaf) { $py = $p; $status.python_origin = 'GitHub runner toolcache' }
+            }
+            if (-not $py) {
+              $installer = Join-Path $root 'python-3.12.10-amd64.exe'
+              Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe' -OutFile $installer -UseBasicParsing -TimeoutSec 180
+              if ((Get-Item -LiteralPath $installer).Length -ne 26964224) { throw 'Python installer size mismatch' }
+              $sig = Get-AuthenticodeSignature -LiteralPath $installer
+              if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false) -ne 'Python Software Foundation') { throw 'Python installer signature mismatch' }
+              $status.python_installer_sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+              $status.python_origin = 'Official signed installer'
+              $dir = Join-Path $root 'python'
+              $args = "/quiet /norestart InstallAllUsers=0 TargetDir=`"$dir`" PrependPath=0 Include_launcher=0 AssociateFiles=0 Shortcuts=0 Include_pip=1 Include_test=0"
+              $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
+              if ($p.ExitCode -notin @(0,3010)) { throw 'Python install failed' }
+              $py = Join-Path $dir 'python.exe'
+            }
+            $identity = & $py -I -c "import platform,struct,sys; print(platform.python_version(),platform.machine(),struct.calcsize('P'),platform.python_implementation())"
+            if ($LASTEXITCODE -ne 0 -or $identity -notmatch '^3\.12\.10 (AMD64|x86_64) 8 CPython$') { throw 'Python identity mismatch' }
+            $status.python_identity = $identity
+            $status.python_executable_sha256 = (Get-FileHash -LiteralPath $py -Algorithm SHA256).Hash.ToLowerInvariant()
+            # No credential environment is passed to the package test step. Never emit its private stdout.
+            & $py -I -u (Join-Path $root 'kit/run_windows.py') --output $output *> (Join-Path $root 'runner.log')
+            $status.runner_exit = $LASTEXITCODE
+            if (-not (Test-Path -LiteralPath "$output.zip" -PathType Leaf)) { throw 'No candidate evidence produced' }
+            $receipt = Get-Content -LiteralPath (Join-Path $output 'receipt.json') -Raw | ConvertFrom-Json
+            $status.status = $receipt.status
+            $status.passed_count = $receipt.passed_count
+            $status.wheel_count = $receipt.wheel_count
+            $status.evidence_sha256 = (Get-FileHash -LiteralPath "$output.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $status.evidence_bytes = (Get-Item -LiteralPath "$output.zip").Length
+            Write-Host 'PRIVATE_CANDIDATE_EXECUTION_COMPLETED'
+          } catch {
+            $status.error = $_.Exception.Message
+            Write-Host 'PRIVATE_CANDIDATE_EXECUTION_HOLD'
+          } finally {
+            $status | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $root 'hosted-status.json') -Encoding utf8
+          }
+      - name: Persist only private evidence and enforce candidate outcome
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_SOURCE_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $root = Join-Path $env:RUNNER_TEMP 'cr001-private'
+            $statusPath = Join-Path $root 'hosted-status.json'
+            if (-not (Test-Path -LiteralPath $statusPath -PathType Leaf)) { throw 'No private execution status' }
+            $h = @{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN"; Accept='application/vnd.github+json'; 'X-GitHub-Api-Version'='2022-11-28'}
+            $api = "https://api.github.com/repos/$env:SOURCE_REPO/contents"
+            $id = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $status = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+            foreach ($name in @('hosted-status.json','evidence.zip','runner.log')) {
+              $file = Join-Path $root $name
+              if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+              if ((Get-Item -LiteralPath $file).Length -gt 4194304) { throw 'Receipt exceeds private transport bound' }
+              $bytes = [IO.File]::ReadAllBytes($file)
+              $body = @{message="evidence: CR001 hosted Windows $id $name";branch=$env:EVIDENCE_BRANCH;content=[Convert]::ToBase64String($bytes)} | ConvertTo-Json -Compress
+              $path = "staging/evidence/cr001-python-hosted/runs/$id/$name"
+              $null = Invoke-RestMethod -Method Put -Uri "$api/$path" -Headers $h -ContentType 'application/json' -Body $body
+              $check = Invoke-RestMethod -Uri "$api/${path}?ref=$env:EVIDENCE_BRANCH" -Headers $h
+              if ([Convert]::ToBase64String([Convert]::FromBase64String($check.content)) -ne [Convert]::ToBase64String($bytes)) { throw 'Private receipt readback mismatch' }
+            }
+            Write-Host 'PRIVATE_EVIDENCE_RETAINED'
+            if ($status.runner_exit -ne 0 -or $status.status -ne 'EXERCISES_PASS_PENDING_AUTHORITY_READBACK' -or $status.passed_count -ne 35) { exit 2 }
+            Write-Host 'CANDIDATE_35_EXERCISES_PASS_PENDING_AUTHORITY_READBACK'
+          } catch {
+            Write-Host 'PRIVATE_EVIDENCE_RETENTION_HOLD'
+            exit 2
+          }
