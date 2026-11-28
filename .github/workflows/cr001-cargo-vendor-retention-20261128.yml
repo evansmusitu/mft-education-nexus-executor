@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 90
     env:
       SOURCE_REPO: evansmusitu/mft-education-nexus-a10-staging2
-      SOURCE_COMMIT: 9c7638a498b8d1340a444cd1c54d38f601880bea
+      SOURCE_COMMIT: d5da977d18bfd88dc208705abbb4f120d8f51cb0
       EVIDENCE_BRANCH: cr001-python-hosted-evidence-20261128
     steps:
       - name: Retrieve original Cargo lock, canonical manifest and retained Rust privately
@@ -29,9 +29,9 @@ jobs:
             if($r.sha -ne $blob){throw 'Blob mismatch'}
             [IO.File]::WriteAllBytes((Join-Path $root $dest),[Convert]::FromBase64String($r.content))
           }
-          FetchFile 'staging/evidence/cr001-python-hosted/qualify_cargo_vendor.py' $env:SOURCE_COMMIT 'vendor.py' 'cc11e0a9c9ecf65a17e460f41d900c76a315c3f5'
+          FetchFile 'staging/evidence/cr001-python-hosted/qualify_cargo_vendor_v2.py' $env:SOURCE_COMMIT 'vendor.py' 'ea9f4f36cc89878a3033fd913430f1ef08ffa52f'
           FetchFile 'staging/evidence/cr001-python-hosted/frozen-Cargo.lock.zlib.b64' 'f9613acaaa7a7804a1e5e2478262a0519f012762' 'lock.b64' 'fc13928ee2ac13f05ec180a69b8bce71c0e370ca'
-          FetchFile 'phase1-input/Cargo.toml' '449bcebb727f6b73d0cb2c69b0f963f07ac528c0' 'Cargo.toml' '1908ef4ebcd657528cf74554e1c744dfaf018ed0'
+          FetchFile 'phase1-input/Cargo.toml' '449bcebb727f6b73d0cb2c69b0f963f07ac528c0' 'input-Cargo.toml' '1908ef4ebcd657528cf74554e1c744dfaf018ed0'
           $dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
           Invoke-WebRequest -Uri "$api/releases/assets/805725381" -Headers $dh -OutFile (Join-Path $root 'rust.zip') -TimeoutSec 600
           Write-Host 'PRIVATE_VENDOR_INPUTS_RETRIEVED'
