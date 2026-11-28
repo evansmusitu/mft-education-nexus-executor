@@ -1,0 +1,67 @@
+name: CR001 PocketSphinx pinned source and installed decoder qualification
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-pocketsphinx-qualification-20261128.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  qualify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      SOURCE_REPO: evansmusitu/mft-education-nexus-a10-staging2
+      SOURCE_COMMIT: 5b6b5fb821ed88ce2300c6887dbf33786249ed57
+      SOURCE_BLOB: 21415225691dc8327bd9ee30d967c6edb6bbf1fa
+      EVIDENCE_BRANCH: cr001-python-hosted-evidence-20261128
+    steps:
+      - name: Fetch pinned private qualification procedure
+        shell: bash
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/psqual"
+          python3 - <<'PY'
+          import os,json,base64,urllib.request,pathlib
+          e=os.environ
+          req=urllib.request.Request('https://api.github.com/repos/'+e['SOURCE_REPO']+'/contents/staging/evidence/cr001-python-hosted/pocketsphinx_qualification_v5.sh?ref='+e['SOURCE_COMMIT'],headers={'Authorization':'Bearer '+e['NEXUS_SOURCE_TOKEN'],'Accept':'application/vnd.github+json'})
+          with urllib.request.urlopen(req,timeout=30) as r:j=json.load(r)
+          assert j['sha']==e['SOURCE_BLOB']
+          (pathlib.Path(e['RUNNER_TEMP'])/'psqual/run.sh').write_bytes(base64.b64decode(j['content']))
+          print('PRIVATE_QUALIFICATION_SOURCE_VERIFIED')
+          PY
+      - name: Build pinned C runtime, full upstream tests, installed decoder fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/psqual"
+          set +e
+          bash "$root/run.sh" "$root" >"$root/execution.log" 2>&1
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" >"$root/runner-exit.txt"
+          echo 'POCKETSPHINX_CANDIDATE_EXECUTION_FINISHED'
+      - name: Retain qualification and failure evidence privately
+        if: ${{ always() && !cancelled() }}
+        shell: bash
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,json,base64,urllib.request,pathlib,sys
+          e=os.environ;root=pathlib.Path(e['RUNNER_TEMP'])/'psqual';out=root/'out'
+          base='https://api.github.com/repos/'+e['SOURCE_REPO']+'/contents/staging/evidence/cr001-python-hosted/pocketsphinx/'+e['GITHUB_RUN_ID']+'-'+e['GITHUB_RUN_ATTEMPT']+'/'
+          headers={'Authorization':'Bearer '+e['NEXUS_SOURCE_TOKEN'],'Accept':'application/vnd.github+json','Content-Type':'application/json'}
+          rc=int((root/'runner-exit.txt').read_text())
+          files=[p for p in out.iterdir() if p.is_file()]+[root/'execution.log',root/'runner-exit.txt']
+          for p in files:
+              raw=p.read_bytes()
+              if len(raw)>500000:raw=raw[:250000]+b'\n[LOG TRUNCATED TO BOUNDED EVIDENCE]\n'+raw[-200000:]
+              body=json.dumps({'message':'evidence: PocketSphinx candidate qualification','branch':e['EVIDENCE_BRANCH'],'content':base64.b64encode(raw).decode()}).encode()
+              with urllib.request.urlopen(urllib.request.Request(base+p.name,data=body,headers=headers,method='PUT'),timeout=60) as r:json.load(r)
+              with urllib.request.urlopen(urllib.request.Request(base+p.name+'?ref='+e['EVIDENCE_BRANCH'],headers=headers),timeout=60) as r:assert base64.b64decode(json.load(r)['content'])==raw
+          print('PRIVATE_POCKETSPHINX_EVIDENCE_RETAINED')
+          sys.exit(0 if rc==0 and (out/'receipt.json').is_file() else 2)
+          PY
