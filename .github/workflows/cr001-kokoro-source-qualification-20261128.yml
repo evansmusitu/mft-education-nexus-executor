@@ -11,9 +11,9 @@ jobs:
     timeout-minutes: 40
     env:
       SOURCE_REPO: evansmusitu/mft-education-nexus-a10-staging2
-      SOURCE_COMMIT: 9e636ab07ab2c62545e71deaf6dab2b62917585b
+      SOURCE_COMMIT: c9a571b9500b7ebcfa0862cd051310c8181e2ae1
       KIT_COMMIT: 31bbad72bd426f59a10b2d03756034eb0beeb228
-      SOURCE_BLOB: 33d0bc5706281f6619aa5584a8688978318a86bc
+      SOURCE_BLOB: 7947230b558c4c9df184384f45f70584f27b07c5
       KIT_BLOB: c85aef0577e1f927651c418ac6751d2a5197b1dd
       KIT_SHA: ec524f9dac5814381823dcb5c4acc2fdccec64d90799943e9db2b5aa9a28acc2
       EVIDENCE_BRANCH: cr001-python-hosted-evidence-20261128
@@ -29,7 +29,7 @@ jobs:
             New-Item -ItemType Directory -Path $root | Out-Null
             $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
             $base="https://api.github.com/repos/$env:SOURCE_REPO/contents/staging/evidence/cr001-python-hosted"
-            $r=Invoke-RestMethod -Uri "$base/qualify_kokoro_source_v2.py?ref=$env:SOURCE_COMMIT" -Headers $h
+            $r=Invoke-RestMethod -Uri "$base/qualify_kokoro_source_v3.py?ref=$env:SOURCE_COMMIT" -Headers $h
             if($r.sha -ne $env:SOURCE_BLOB){throw 'Code blob mismatch'}
             [IO.File]::WriteAllBytes((Join-Path $root 'roles.py'),[Convert]::FromBase64String($r.content))
             $r=Invoke-RestMethod -Uri "$base/MFT_CR001_PYTHON_QUALIFICATION_KIT.zip.b64?ref=$env:KIT_COMMIT" -Headers $h
