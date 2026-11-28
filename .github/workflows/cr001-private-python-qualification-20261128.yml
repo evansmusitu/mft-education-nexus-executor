@@ -23,17 +23,20 @@ jobs:
       - name: Verify private kit and private receipt write route
         shell: pwsh
         env:
-          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_SOURCE_TOKEN }}
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $stage = 'CREDENTIAL'
           try {
-            if (-not $env:NEXUS_SOURCE_TOKEN) { throw 'No source credential' }
+            if ([string]::IsNullOrWhiteSpace($env:NEXUS_SOURCE_TOKEN)) { throw 'No source credential' }
+            $stage = 'PRIVATE_READ'
             $h = @{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN"; Accept='application/vnd.github+json'; 'X-GitHub-Api-Version'='2022-11-28'}
             $api = "https://api.github.com/repos/$env:SOURCE_REPO/contents"
             $root = Join-Path $env:RUNNER_TEMP 'cr001-private'
             New-Item -ItemType Directory -Path $root | Out-Null
             $r = Invoke-RestMethod -Uri "$api/$($env:KIT_PATH)?ref=$env:SOURCE_COMMIT" -Headers $h
             if ($r.sha -ne $env:KIT_BLOB -or $r.encoding -ne 'base64') { throw 'Private kit blob mismatch' }
+            $stage = 'KIT_INTEGRITY'
             $encoded = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r.content))
             $kit = Join-Path $root 'kit.zip'
             [IO.File]::WriteAllBytes($kit,[Convert]::FromBase64String($encoded))
@@ -47,6 +50,7 @@ jobs:
               if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Kit member hash mismatch' }
             }
             # Fail before expensive work if private evidence cannot be retained. No public artifacts.
+            $stage = 'PRIVATE_WRITE'
             $id = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
             $marker = @{run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT; workflow_commit=$env:GITHUB_SHA; kit_sha256=$env:KIT_SHA256; private_transport_only=$true; admission_credit_awarded=$false} | ConvertTo-Json -Compress
             $body = @{message="evidence: hosted qualification transport $id";branch=$env:EVIDENCE_BRANCH;content=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($marker))} | ConvertTo-Json -Compress
@@ -54,7 +58,7 @@ jobs:
             Write-Host 'PRIVATE_KIT_HASH_AND_RECEIPT_ROUTE_PASS'
           } catch {
             # Do not print the remote API response or private data.
-            Write-Host 'PRIVATE_TRANSPORT_HOLD'
+            Write-Host ('PRIVATE_TRANSPORT_HOLD_STAGE_' + $stage)
             exit 2
           }
       - name: Acquire and exercise exact locked Python substrate
@@ -111,7 +115,7 @@ jobs:
         if: ${{ always() && !cancelled() }}
         shell: pwsh
         env:
-          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_SOURCE_TOKEN }}
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
         run: |
           $ErrorActionPreference = 'Stop'
           try {
