@@ -1,0 +1,83 @@
+name: CR001 Kokoro exact source qualification
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-kokoro-source-qualification-20261128.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  roles:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      SOURCE_REPO: evansmusitu/mft-education-nexus-a10-staging2
+      SOURCE_COMMIT: d97a6cf09363733282ae7163fbfaf9d1cf64deb7
+      KIT_COMMIT: 31bbad72bd426f59a10b2d03756034eb0beeb228
+      SOURCE_BLOB: 66e6d4f0ef0bcea6c313b832d33ab4bb70bae9ae
+      KIT_BLOB: c85aef0577e1f927651c418ac6751d2a5197b1dd
+      KIT_SHA: ec524f9dac5814381823dcb5c4acc2fdccec64d90799943e9db2b5aa9a28acc2
+      EVIDENCE_BRANCH: cr001-python-hosted-evidence-20261128
+    steps:
+      - name: Retrieve pinned private kit and role closure code
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try {
+            $root=Join-Path $env:RUNNER_TEMP 'cr001-kokoro'
+            New-Item -ItemType Directory -Path $root | Out-Null
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $base="https://api.github.com/repos/$env:SOURCE_REPO/contents/staging/evidence/cr001-python-hosted"
+            $r=Invoke-RestMethod -Uri "$base/qualify_kokoro_source.py?ref=$env:SOURCE_COMMIT" -Headers $h
+            if($r.sha -ne $env:SOURCE_BLOB){throw 'Code blob mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'roles.py'),[Convert]::FromBase64String($r.content))
+            $r=Invoke-RestMethod -Uri "$base/MFT_CR001_PYTHON_QUALIFICATION_KIT.zip.b64?ref=$env:KIT_COMMIT" -Headers $h
+            if($r.sha -ne $env:KIT_BLOB){throw 'Kit blob mismatch'}
+            $raw=[Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r.content))
+            $zip=Join-Path $root 'kit.zip'
+            [IO.File]::WriteAllBytes($zip,[Convert]::FromBase64String($raw))
+            if((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:KIT_SHA){throw 'Kit mismatch'}
+            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $root 'kit')
+            Write-Host 'PRIVATE_ORIGINAL_KIT_AND_ROLE_CODE_VERIFIED'
+          } catch {Write-Host 'PRIVATE_INPUT_HOLD';exit 2}
+      - name: Acquire exact source and model, install exact inference closure and synthesize offline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-kokoro'
+          $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          if(-not(Test-Path -LiteralPath $py)){throw 'Exact Python missing'}
+          & $py -I (Join-Path $root 'roles.py') (Join-Path $root 'kit') (Join-Path $root 'evidence') *> (Join-Path $root 'runner.log')
+          $rc=$LASTEXITCODE
+          Set-Content -LiteralPath (Join-Path $root 'exit.txt') -Value $rc
+          Write-Host 'ROLE_CLOSURE_CANDIDATE_EXECUTION_COMPLETE'
+          exit 0
+      - name: Retain private receipt and enforce candidate verdict
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try {
+            $root=Join-Path $env:RUNNER_TEMP 'cr001-kokoro'
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $base="https://api.github.com/repos/$env:SOURCE_REPO/contents/staging/evidence/cr001-python-hosted/kokoro-source/$id"
+            $files=@((Join-Path $root 'evidence.zip'),(Join-Path $root 'evidence/receipt.json'),(Join-Path $root 'runner.log'),(Join-Path $root 'exit.txt'))
+            foreach($p in $files) {
+              if(-not(Test-Path -LiteralPath $p -PathType Leaf)){continue}
+              if((Get-Item -LiteralPath $p).Length -gt 900000){throw 'Private receipt size limit'}
+              $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($p))
+              $body=@{message="evidence: role closure candidate $id";branch=$env:EVIDENCE_BRANCH;content=$data}|ConvertTo-Json -Compress
+              $uri="$base/$([IO.Path]::GetFileName($p))"
+              $null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body
+              $r=Invoke-RestMethod -Uri "${uri}?ref=$env:EVIDENCE_BRANCH" -Headers $h
+              if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Readback mismatch'}
+            }
+            Write-Host 'PRIVATE_ROLE_EVIDENCE_RETAINED'
+            if((Get-Content -LiteralPath (Join-Path $root 'exit.txt') -Raw).Trim() -ne '0'){exit 2}
+            Write-Host 'KOKORO_SOURCE_PASS_PENDING_AUTHORITY_READBACK'
+          } catch {Write-Host 'PRIVATE_ROLE_RETENTION_HOLD';exit 2}
