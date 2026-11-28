@@ -1,0 +1,98 @@
+name: CR001 exact Cargo Tauri CLI Windows qualification
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-tauri-cli-qualification-20261128.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  tauri:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Qualify official Cargo Tauri CLI asset and build command boundary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-tauri'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $receipt=[ordered]@{schema='mft.nexus.cr001.tauri_cli_candidate.v1';run_id=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;workflow_commit=$env:GITHUB_SHA;passed=$false;production_authorized=$false;admission_credit_awarded=$false;full_msi_built=$false}
+          try {
+            $sha='b6844470bcbf1da6e5dbf01990ae317d4d7969171628bb8badbdbff2e3d06d23'
+            $url='https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.11.2/cargo-tauri-x86_64-pc-windows-msvc.zip'
+            $zip=Join-Path $root 'cli.zip'
+            Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 180
+            if((Get-Item -LiteralPath $zip).Length -ne 7414116 -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha){throw 'Archive mismatch'}
+            $receipt.source=@{release_id=323734892;tag='tauri-cli-v2.11.2';url=$url;archive_sha256=$sha;bytes=7414116}
+            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $root 'cli')
+            $bins=@(Get-ChildItem -LiteralPath (Join-Path $root 'cli') -Recurse -File -Filter 'cargo-tauri.exe')
+            if($bins.Count -ne 1){throw 'Cargo CLI missing or ambiguous'}
+            $exe=$bins[0]
+            $b=[IO.File]::ReadAllBytes($exe.FullName)
+            $off=[BitConverter]::ToInt32($b,60)
+            if($b[0] -ne 77 -or $b[1] -ne 90 -or [BitConverter]::ToUInt32($b,$off) -ne 17744 -or [BitConverter]::ToUInt16($b,$off+4) -ne 34404){throw 'Not x64 PE'}
+            $receipt.binary=@{sha256=(Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant();bytes=$exe.Length;machine='AMD64'}
+            $env:PATH=$exe.DirectoryName+';'+$env:PATH
+            if((Get-Command cargo-tauri.exe).Source -ne $exe.FullName){throw 'PATH identity mismatch'}
+            $version=(& cargo tauri --version 2>&1 | Out-String).Trim()
+            if($LASTEXITCODE -ne 0 -or $version -notmatch '^tauri-cli 2\.11\.2$|^cargo-tauri 2\.11\.2$'){throw 'Canonical cargo invocation version mismatch'}
+            $receipt.version=$version
+            $help=(& cargo tauri build --help 2>&1 | Out-String)
+            if($LASTEXITCODE -ne 0 -or $help -notmatch '--no-bundle' -or $help -notmatch '--config'){throw 'Build command surface mismatch'}
+            Set-Content -LiteralPath (Join-Path $root 'build-help.txt') -Value $help
+            $fixture=Join-Path $root 'fixture'
+            New-Item -ItemType Directory -Path $fixture | Out-Null
+            Push-Location $fixture
+            try {
+              $env:CARGO_NET_OFFLINE='true'
+              $init=(& cargo tauri init --ci --app-name 'Nexus qualification fixture' --window-title 'Nexus fixture' --frontend-dist '../dist' 2>&1 | Out-String)
+              $rc=$LASTEXITCODE
+              Set-Content -LiteralPath (Join-Path $root 'init.log') -Value $init
+              if($rc -ne 0){throw 'CLI initialization failed'}
+              $cfg=Join-Path $fixture 'src-tauri/tauri.conf.json'
+              $cargo=Join-Path $fixture 'src-tauri/Cargo.toml'
+              if(-not(Test-Path -LiteralPath $cfg) -or -not(Test-Path -LiteralPath $cargo)){throw 'Generated build inputs missing'}
+              $obj=Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json
+              if($obj.productName -ne 'Nexus qualification fixture'){throw 'Fixture configuration mismatch'}
+              $receipt.generated_config_sha256=(Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash.ToLowerInvariant()
+              $receipt.generated_cargo_sha256=(Get-FileHash -LiteralPath $cargo -Algorithm SHA256).Hash.ToLowerInvariant()
+              $bad=Join-Path $fixture 'invalid.json'
+              Set-Content -LiteralPath $bad -Value '{ invalid json'
+              $neg=(& cargo tauri build --no-bundle --config $bad 2>&1 | Out-String)
+              $negExit=$LASTEXITCODE
+              Set-Content -LiteralPath (Join-Path $root 'negative.log') -Value $neg
+              if($negExit -eq 0 -or $neg -notmatch '(?i)json|parse|config'){throw 'Invalid build config not rejected'}
+              $receipt.invalid_build_config_rejected=$true
+            } finally {Pop-Location}
+            $receipt.present=$true;$receipt.pinned_or_identified=$true;$receipt.integrity_verified=$true;$receipt.configured=$true;$receipt.exercised=$true;$receipt.passed=$true
+            Write-Host 'TAURI_CLI_CANDIDATE_EXERCISE_PASS'
+          } catch {$receipt.error=$_.Exception.Message;Write-Host 'TAURI_CLI_CANDIDATE_HOLD'}
+          $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $root 'receipt.json') -Encoding utf8
+          exit 0
+      - name: Retain private receipt and enforce result
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try {
+            $root=Join-Path $env:RUNNER_TEMP 'cr001-tauri'
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $base="https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2/contents/staging/evidence/cr001-python-hosted/tauri/$id"
+            foreach($name in @('receipt.json','build-help.txt','init.log','negative.log')) {
+              $file=Join-Path $root $name
+              if(-not(Test-Path -LiteralPath $file -PathType Leaf)){continue}
+              $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+              $body=@{message="evidence: Tauri CLI candidate $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+              $uri="$base/$name"
+              $null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body
+              $r=Invoke-RestMethod -Uri "${uri}?ref=cr001-python-hosted-evidence-20261128" -Headers $h
+              if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Readback mismatch'}
+            }
+            $r=Get-Content -LiteralPath (Join-Path $root 'receipt.json') -Raw | ConvertFrom-Json
+            if($r.passed -ne $true){exit 2}
+            Write-Host 'TAURI_CLI_EVIDENCE_RETAINED_PENDING_AUTHORITY_READBACK'
+          } catch {Write-Host 'TAURI_PRIVATE_RETENTION_HOLD';exit 2}
