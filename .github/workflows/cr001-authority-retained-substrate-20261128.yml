@@ -1,0 +1,106 @@
+name: CR001 authority retained substrate replay
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-authority-retained-substrate-20261128.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  audit:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      SOURCE_REPO: evansmusitu/mft-education-nexus-a10-staging2
+      SOURCE_COMMIT: 273bbfd01ec05fe42f966694968d41964d275537
+      EVIDENCE_BRANCH: cr001-python-hosted-evidence-20261128
+    steps:
+      - name: Acquire only pinned retained private evidence and runtime bytes
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-authority-replay'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          try {
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $api="https://api.github.com/repos/$env:SOURCE_REPO"
+            $base="$api/contents/staging/evidence/cr001-python-hosted"
+            function FetchFile($path,$ref,$dest,$blob) {
+              $r=Invoke-RestMethod -Uri "$base/${path}?ref=$ref" -Headers $h
+              if($blob -and $r.sha -ne $blob){throw 'Blob identity mismatch'}
+              [IO.File]::WriteAllBytes((Join-Path $root $dest),[Convert]::FromBase64String($r.content))
+            }
+            FetchFile 'MFT_CR001_PYTHON_QUALIFICATION_KIT.zip.b64' '31bbad72bd426f59a10b2d03756034eb0beeb228' 'kit.b64' 'c85aef0577e1f927651c418ac6751d2a5197b1dd'
+            [IO.File]::WriteAllBytes((Join-Path $root 'kit.zip'),[Convert]::FromBase64String([IO.File]::ReadAllText((Join-Path $root 'kit.b64'))))
+            FetchFile 'full-graph/46181337283-1/evidence.zip' $env:SOURCE_COMMIT 'graph.zip' '3743e72a8b336bd3d1b8ae8416dd167de0fefd43'
+            foreach($role in @('rust','chromium')) {
+              FetchFile "runtime-reconstruction/46181126368-1-$role/file-manifest.json" $env:SOURCE_COMMIT "$role-manifest.json" ''
+            }
+            $private=Invoke-RestMethod -Uri $api -Headers $h
+            if($private.private -ne $true){throw 'Private repository boundary'}
+            foreach($e in @(@{role='rust';id=805725381;release=461802934;sha='c9565e606c54dd8f3a89658e9d8e93afe7d158c0452a172ee0e48cd6d760b1f8';size=147373188},@{role='chromium';id=805732515;release=461804274;sha='dacee95143b76b84c1bca6511972bfcdd663f4af2e390687128895df31b1c031';size=322758334})) {
+              $rel=Invoke-RestMethod -Uri "$api/releases/$($e.release)" -Headers $h
+              $a=@($rel.assets|Where-Object {$_.id -eq $e.id})
+              if($rel.draft -ne $true -or $a.Count -ne 1 -or $a[0].digest -ne "sha256:$($e.sha)" -or $a[0].size -ne $e.size){throw 'Release metadata mismatch'}
+              $file=Join-Path $root "$($e.role).zip"
+              $dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+              Invoke-WebRequest -Uri "$api/releases/assets/$($e.id)" -Headers $dh -OutFile $file -TimeoutSec 600
+              if((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $e.sha){throw 'Asset mismatch'}
+            }
+            Write-Host 'PRIVATE_RETAINED_INPUTS_VERIFIED'
+          } catch {Write-Host 'PRIVATE_RETAINED_INPUT_HOLD';exit 2}
+      - name: Acquire pinned authority code and exact browser dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-authority-replay'
+          $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          $url='https://raw.githubusercontent.com/evansmusitu/mft-education-nexus-executor/8ad45e13be50c076901428ce06efabfc35084520/authority/cr001/audit_retained_substrate.py'
+          Invoke-WebRequest -Uri $url -OutFile (Join-Path $root 'audit.py')
+          & $py -I -c "import hashlib,pathlib,sys;p=pathlib.Path(sys.argv[1]).read_bytes();assert hashlib.sha1(b'blob '+str(len(p)).encode()+b'\0'+p).hexdigest()=='c13853f1f776bc3e63494f62208c112940f7230a'" (Join-Path $root 'audit.py')
+          if($LASTEXITCODE -ne 0){throw 'Authority code mismatch'}
+          @'
+          playwright==1.62.0 --hash=sha256:92c0d98ed04eb35af557b709875edba415b1f548bdb22ddb5bb3e1e6c835c2f1
+          greenlet==3.5.5 --hash=sha256:49ddacd36af37735fab103846f4ee4d18a492dde72730d1699c0c8ebe30d9f18
+          pyee==13.0.1 --hash=sha256:af2f8fede4171ef667dfded53f96e2ed0d6e6bd7ee3bb46437f77e3b57689228
+          typing_extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+          '@ | Set-Content -Encoding ascii -LiteralPath (Join-Path $root 'acquire.lock')
+          & $py -I -m pip download --no-deps --require-hashes --only-binary=:all: -r (Join-Path $root 'acquire.lock') --dest (Join-Path $root 'browser-wheels') *> (Join-Path $root 'acquisition.log')
+          if($LASTEXITCODE -ne 0){throw 'Pinned browser wheel acquisition failed'}
+      - name: Replay retained assets and audit original Python evidence without transport credential
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-authority-replay'
+          $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          & $py -I (Join-Path $root 'audit.py') $root *> (Join-Path $root 'audit-run.log')
+          Set-Content -LiteralPath (Join-Path $root 'exit.txt') -Value $LASTEXITCODE
+          Write-Host 'AUTHORITY_REPLAY_EXECUTED'
+          exit 0
+      - name: Retain authority replay receipt privately
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try {
+            $root=Join-Path $env:RUNNER_TEMP 'cr001-authority-replay'
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $base="https://api.github.com/repos/$env:SOURCE_REPO/contents/staging/evidence/cr001-python-hosted/authority-replay/$id"
+            foreach($f in @(Get-ChildItem -LiteralPath $root -File|Where-Object {$_.Name -eq 'audit.json' -or $_.Extension -eq '.log' -or $_.Name -eq 'exit.txt'})){
+              if($f.Length -gt 900000){throw 'Receipt size bound'}
+              $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+              $body=@{message="authority replay evidence $id";branch=$env:EVIDENCE_BRANCH;content=$data}|ConvertTo-Json -Compress
+              $uri="$base/$($f.Name)"
+              for($i=1;$i -le 5;$i++){try{$null=Invoke-RestMethod -Uri $uri -Method Put -Headers $h -ContentType 'application/json' -Body $body;break}catch{if($i -eq 5){throw};Start-Sleep -Seconds (2*$i)}}
+              $r=Invoke-RestMethod -Uri "${uri}?ref=$env:EVIDENCE_BRANCH" -Headers $h
+              if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Readback mismatch'}
+            }
+            $r=Get-Content -LiteralPath (Join-Path $root 'audit.json') -Raw | ConvertFrom-Json
+            if($r.passed -ne $true){exit 2}
+            Write-Host 'AUTHORITY_RETAINED_RUNTIME_REPLAY_PASS_NO_GLOBAL_CLEANROOM_CLAIM'
+          } catch {Write-Host 'AUTHORITY_REPLAY_HOLD';exit 2}
