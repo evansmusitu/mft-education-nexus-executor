@@ -1,0 +1,24 @@
+name: CR001 Windows Python public infrastructure preflight
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-windows-python-preflight-20261128.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  preflight:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Check standard x64 host and official package endpoints
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Wrong host' }
+          Resolve-DnsName pypi.org -ErrorAction Stop | Out-Null
+          Resolve-DnsName files.pythonhosted.org -ErrorAction Stop | Out-Null
+          $r = Invoke-WebRequest -Uri 'https://pypi.org/simple/pip/' -UseBasicParsing -TimeoutSec 30
+          if ($r.StatusCode -ne 200) { throw 'Package index not available' }
+          $r = Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe' -Method Head -UseBasicParsing -TimeoutSec 30
+          if ($r.StatusCode -ne 200) { throw 'Pinned Python installer not available' }
+          Write-Host 'WINDOWS_AMD64_PYPI_AND_PYTHON_ORG_PREFLIGHT_PASS'
