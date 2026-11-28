@@ -1,0 +1,94 @@
+name: CR001 exact native runtime and canonical desktop source integration
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-native-integration-20261128.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Retrieve declared private payloads only
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-native'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          $stage='source'
+          try {
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/audit_native_integration.py?ref=2d7dc3838900a149f041b8e6fc3c3e0635adbbf2" -Headers $h
+            if($r.sha -ne '3c5e77b3716c3b985e735e18d2c87b7593458925'){throw 'Code blob mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'audit.py'),[Convert]::FromBase64String($r.content))
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/canonical-native-source.zip.b64?ref=111ce85ade4f8f2c941b6c5b1187a33ebef5675b" -Headers $h
+            if($r.sha -ne '90e2dab7861f09e52ca2c678bee6f59122d212fb'){throw 'Source blob mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'source.zip'),[Convert]::FromBase64String([Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r.content))))
+            $r=Invoke-RestMethod -Uri "$api/contents/src-tauri/resources/update/trusted-update-public-key.b64?ref=c6be1ed2f9c1f8a7e990b78517776edbe38b1aaa" -Headers $h
+            if($r.sha -ne '8378b17174df9f25f23b498d0ee1df12ee65de82'){throw 'Public key blob mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'public-key.b64'),[Convert]::FromBase64String($r.content))
+            $dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+            $assets=@(
+              @{id=546192327;name='native.zip';sha='03a5148acf8f7b7d07d116ec76980162280aacbd3a3acf997522d3b028237350';bytes=200225958},
+              @{id=805835510;name='vendor.zip';sha='590a9fd85e36b01496e23d96693e22663b7125fb56ed24fac0fc3a58870c51b2';bytes=117775332},
+              @{id=805835812;name='vendor-manifest.json';sha='d6752e2df4a6b69f29609a99dc78300358302cfa6687bdad22f06ac1f64c9ee6';bytes=4287968},
+              @{id=805725381;name='rust.zip';sha='c9565e606c54dd8f3a89658e9d8e93afe7d158c0452a172ee0e48cd6d760b1f8';bytes=147373188}
+            )
+            foreach($a in $assets){
+              $stage=$a.name
+              $p=Join-Path $root $a.name
+              Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $dh -OutFile $p -TimeoutSec 600
+              if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.sha -or (Get-Item -LiteralPath $p).Length -ne $a.bytes){throw 'Asset identity mismatch'}
+            }
+            Write-Host 'ALL_DECLARED_NATIVE_INPUTS_VERIFIED'
+          } catch {Write-Host ('NATIVE_ACQUISITION_HOLD_'+$stage);exit 2}
+      - name: Rehydrate and exercise original tools and check actual app source offline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-native'
+          Add-Type -AssemblyName System.Drawing
+          $bmp=[System.Drawing.Bitmap]::new(1200,260)
+          $g=[System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::White)
+          $font=[System.Drawing.Font]::new('Arial',64,[System.Drawing.FontStyle]::Bold)
+          $g.DrawString('NEXUS OFFLINE',$font,[System.Drawing.Brushes]::Black,20,50)
+          $bmp.Save((Join-Path $root 'ocr.png'),[System.Drawing.Imaging.ImageFormat]::Png)
+          $font.Dispose();$g.Dispose();$bmp.Dispose()
+          $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          & $py -I (Join-Path $root 'audit.py') $root *> (Join-Path $root 'runner.log')
+          Set-Content -LiteralPath (Join-Path $root 'exit.txt') -Value $LASTEXITCODE
+          Write-Host 'NATIVE_INTEGRATION_DIAGNOSTIC_EXECUTED'
+          exit 0
+      - name: Retain private diagnostic and enforce actual result
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try {
+            $root=Join-Path $env:RUNNER_TEMP 'cr001-native'
+            $out=Join-Path $root 'out'
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $base="https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2/contents/staging/evidence/cr001-python-hosted/native-integration/$id"
+            foreach($f in Get-ChildItem -LiteralPath $out -File) {
+              if($f.Length -gt 900000){throw 'Log bound'}
+              $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+              $body=@{message="evidence: native integration diagnostic $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+              $uri="$base/$($f.Name)"
+              $null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body
+              $r=Invoke-RestMethod -Uri "${uri}?ref=cr001-python-hosted-evidence-20261128" -Headers $h
+              if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Readback mismatch'}
+            }
+            Write-Host 'PRIVATE_NATIVE_DIAGNOSTIC_RETAINED'
+            $j=Get-Content -LiteralPath (Join-Path $out 'receipt.json') -Raw|ConvertFrom-Json
+            if($j.passed -ne $true){exit 2}
+            Write-Host 'NATIVE_DIAGNOSTIC_PASS_NOT_GLOBAL_ADMISSION'
+          } catch {Write-Host 'PRIVATE_NATIVE_DIAGNOSTIC_HOLD';exit 2}
