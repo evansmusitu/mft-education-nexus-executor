@@ -11,9 +11,9 @@ jobs:
     timeout-minutes: 15
     env:
       SOURCE_REPO: evansmusitu/mft-education-nexus-a10-staging2
-      SOURCE_COMMIT: fe6d9114ea5f70f43b7140f2df49c47b8ab97745
+      SOURCE_COMMIT: 67fcd7cdb9a2e64c239f35f5a8d7e7f6fbd220ce
       EVIDENCE_BRANCH: cr001-python-hosted-evidence-20261128
-      SOURCE_BLOB: 329d9b7496e26e3d2386223df6b174db5e4aff93
+      SOURCE_BLOB: 93b048af9246628633bacc1719f737b1e04a4259
     steps:
       - name: Retrieve private reconstruction code
         shell: pwsh
@@ -25,7 +25,7 @@ jobs:
             $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
             $root=Join-Path $env:RUNNER_TEMP 'cr001-recovery'
             New-Item -ItemType Directory -Path $root | Out-Null
-            $r=Invoke-RestMethod -Uri "https://api.github.com/repos/$env:SOURCE_REPO/contents/staging/evidence/cr001-python-hosted/recover_source_wheels_v3.py?ref=$env:SOURCE_COMMIT" -Headers $h
+            $r=Invoke-RestMethod -Uri "https://api.github.com/repos/$env:SOURCE_REPO/contents/staging/evidence/cr001-python-hosted/recover_srt_v4.py?ref=$env:SOURCE_COMMIT" -Headers $h
             if ($r.sha -ne $env:SOURCE_BLOB) {throw 'Source blob mismatch'}
             [IO.File]::WriteAllBytes((Join-Path $root 'recover.py'),[Convert]::FromBase64String($r.content))
             Write-Host 'PRIVATE_RECOVERY_SOURCE_VERIFIED'
@@ -71,5 +71,5 @@ jobs:
             }
             Write-Host 'PRIVATE_RECOVERY_EVIDENCE_RETAINED'
             if((Get-Content -LiteralPath (Join-Path $root 'exit.txt') -Raw).Trim() -ne '0'){exit 2}
-            Write-Host 'BOTH_EXACT_WHEELS_RECOVERED_PENDING_AUTHORITY_READBACK'
+            Write-Host 'SRT_EXACT_WHEEL_RECOVERED_PENDING_AUTHORITY_READBACK'
           } catch {Write-Host 'RECOVERY_RETENTION_HOLD';exit 2}
