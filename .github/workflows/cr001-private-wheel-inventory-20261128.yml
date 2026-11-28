@@ -1,0 +1,92 @@
+name: CR001 private exact-wheel availability inventory
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-private-wheel-inventory-20261128.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  inventory:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    env:
+      SOURCE_REPO: evansmusitu/mft-education-nexus-a10-staging2
+      SOURCE_COMMIT: 31bbad72bd426f59a10b2d03756034eb0beeb228
+      EVIDENCE_BRANCH: cr001-python-hosted-evidence-20261128
+      KIT_BLOB: c85aef0577e1f927651c418ac6751d2a5197b1dd
+      KIT_SHA256: ec524f9dac5814381823dcb5c4acc2fdccec64d90799943e9db2b5aa9a28acc2
+    steps:
+      - name: Retrieve exact private kit
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            if (-not $env:NEXUS_SOURCE_TOKEN) { throw 'Missing credential' }
+            $h = @{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN"; Accept='application/vnd.github+json'}
+            $root = Join-Path $env:RUNNER_TEMP 'cr001-inventory'
+            New-Item -ItemType Directory -Path $root | Out-Null
+            $r = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:SOURCE_REPO/contents/staging/evidence/cr001-python-hosted/MFT_CR001_PYTHON_QUALIFICATION_KIT.zip.b64?ref=$env:SOURCE_COMMIT" -Headers $h
+            if ($r.sha -ne $env:KIT_BLOB) { throw 'Wrong blob' }
+            $encoded = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r.content))
+            $kit = Join-Path $root 'kit.zip'
+            [IO.File]::WriteAllBytes($kit,[Convert]::FromBase64String($encoded))
+            if ((Get-FileHash -LiteralPath $kit -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:KIT_SHA256) { throw 'Wrong kit' }
+            Write-Host 'PRIVATE_INVENTORY_INPUT_VERIFIED'
+          } catch { Write-Host 'PRIVATE_INVENTORY_INPUT_HOLD'; exit 2 }
+      - name: Compare all locked wheel digests against official PyPI metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'cr001-inventory'
+          @'
+          import concurrent.futures as cf, hashlib, json, os, pathlib, re, urllib.parse, urllib.request, urllib.error, zipfile
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'cr001-inventory'
+          with zipfile.ZipFile(root/'kit.zip') as z: lock=z.read('requirements.lock')
+          if hashlib.sha256(lock).hexdigest()!='11a8ed336b9deb597b20fa13067e36ce67c510b27bfd5635f66b32cee1737480': raise SystemExit(2)
+          rows=[]
+          for line in lock.decode().splitlines():
+              m=re.fullmatch(r'([A-Za-z0-9_.-]+)==([^\s]+) --hash=sha256:([a-f0-9]{64})',line.strip())
+              if not m: raise SystemExit(2)
+              rows.append(m.groups())
+          if len(rows)!=141: raise SystemExit(2)
+          def check(row):
+              n,v,h=row
+              out={'name':n,'version':v,'locked_sha256':h}
+              url='https://pypi.org/pypi/'+urllib.parse.quote(n,safe='')+'/'+urllib.parse.quote(v,safe='')+'/json'
+              try:
+                  with urllib.request.urlopen(url,timeout=20) as r: data=json.load(r)
+                  wheels=[{'filename':x['filename'],'sha256':x['digests']['sha256'],'size':x['size'],'yanked':x.get('yanked',False)} for x in data['urls'] if x['packagetype']=='bdist_wheel']
+                  sdists=[{'filename':x['filename'],'sha256':x['digests']['sha256'],'size':x['size']} for x in data['urls'] if x['packagetype']=='sdist']
+                  exact=[x for x in wheels if x['sha256']==h]
+                  out.update(wheel_count=len(wheels),exact_wheels=exact,sdists=sdists,status='EXACT_WHEEL_LISTED' if exact else ('SOURCE_ONLY' if not wheels and sdists else 'LOCKED_WHEEL_NOT_LISTED'))
+              except urllib.error.HTTPError as e: out.update(status='VERSION_OR_HTTP_ERROR',http_status=e.code)
+              except Exception as e: out.update(status='REQUEST_ERROR',error_type=type(e).__name__)
+              return out
+          with cf.ThreadPoolExecutor(max_workers=8) as ex: result=list(ex.map(check,rows))
+          counts={k:sum(x['status']==k for x in result) for k in sorted({x['status'] for x in result})}
+          (root/'inventory.json').write_text(json.dumps({'schema':'mft.nexus.cr001.exact_wheel_availability_inventory.v1','run_id':os.environ['GITHUB_RUN_ID'],'run_attempt':os.environ['GITHUB_RUN_ATTEMPT'],'lock_sha256':hashlib.sha256(lock).hexdigest(),'counts':counts,'rows':result,'metadata_only':True,'admission_credit_awarded':False},indent=2)+'\n',encoding='utf8')
+          '@ | Set-Content -LiteralPath (Join-Path $root 'inventory.py') -Encoding utf8
+          python -I (Join-Path $root 'inventory.py') *> (Join-Path $root 'inventory.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Inventory failed' }
+          Write-Host 'PRIVATE_METADATA_INVENTORY_COMPLETED'
+      - name: Retain inventory privately and verify readback
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $h = @{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN"; Accept='application/vnd.github+json'}
+            $root = Join-Path $env:RUNNER_TEMP 'cr001-inventory'
+            $bytes=[IO.File]::ReadAllBytes((Join-Path $root 'inventory.json'))
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $uri="https://api.github.com/repos/$env:SOURCE_REPO/contents/staging/evidence/cr001-python-hosted/inventory/$id.json"
+            $encoded=[Convert]::ToBase64String($bytes)
+            $body=@{message="evidence: exact wheel availability inventory $id";branch=$env:EVIDENCE_BRANCH;content=$encoded}|ConvertTo-Json -Compress
+            $null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body
+            $r=Invoke-RestMethod -Uri "${uri}?ref=$env:EVIDENCE_BRANCH" -Headers $h
+            if ([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $encoded) { throw 'Readback mismatch' }
+            Write-Host 'PRIVATE_INVENTORY_READBACK_PASS'
+          } catch { Write-Host 'PRIVATE_INVENTORY_RETENTION_HOLD'; exit 2 }
