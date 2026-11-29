@@ -1,0 +1,76 @@
+name: CR001 clean-room host capability and tool inventory
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-cleanroom-host-preflight-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  preflight:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Inspect host capabilities without modifying virtualization or network policy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-host-inventory'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $os=Get-CimInstance Win32_OperatingSystem
+          $cpu=Get-CimInstance Win32_Processor|Select-Object -First 1
+          $info=[ordered]@{schema='mft.nexus.cr001.cleanroom_host_preflight.v1';run_id=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;runner_image=$env:ImageOS;runner_image_version=$env:ImageVersion;os=$os.Caption;os_version=$os.Version;architecture=$env:RUNNER_ARCH;hypervisor_present=(Get-CimInstance Win32_ComputerSystem).HypervisorPresent;virtualization_firmware_enabled=$cpu.VirtualizationFirmwareEnabled;vm_monitor_extensions=$cpu.VMMonitorModeExtensions;guest_isolation_proven=$false;global_cleanroom_pass=$false;production_authorized=$false;phase2_admitted=$false}
+          $info.disks=@(Get-PSDrive -PSProvider FileSystem|Where-Object {$null -ne $_.Free}|Select-Object Name,Free,Used)
+          $info.hyperv_role=try{(Get-WindowsFeature Hyper-V).InstallState.ToString()}catch{'unavailable'}
+          $info.hyperv_commands=[bool](Get-Command Get-VMHost -ErrorAction SilentlyContinue)
+          $info.hyperv_host_query=try{if($info.hyperv_commands){$x=Get-VMHost -ErrorAction Stop;@{success=$true;logical_processors=$x.LogicalProcessorCount}}else{@{success=$false;reason='No host command'}}}catch{@{success=$false;reason='Host query failed'}}
+          $info.container_engine=try{if(Get-Command docker -ErrorAction SilentlyContinue){$x=docker info --format '{{.OSType}}' 2>$null;@{available=($LASTEXITCODE -eq 0);os_type=$x;local_images=@(docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}' 2>$null)}}else{@{available=$false}}}catch{@{available=$false}}
+          $vswhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs=if(Test-Path -LiteralPath $vswhere){& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath}else{''}
+          $toolRoots=@()
+          if($vs){$toolRoots+=@((Join-Path $vs 'VC/Tools/MSVC'),(Join-Path $vs 'VC/Auxiliary/Build'))}
+          $sdk="${env:ProgramFiles(x86)}\Windows Kits\10"
+          foreach($n in @('bin','Include','Lib')){$toolRoots+=Join-Path $sdk $n}
+          $toolRoots+=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64'
+          $toolRoots+=@("${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application","C:\Program Files\PostgreSQL\14\bin")
+          $inventory=@()
+          foreach($p in $toolRoots){
+            if(-not(Test-Path -LiteralPath $p -PathType Container)){$inventory+=@{root=$p;present=$false};continue}
+            $files=@(Get-ChildItem -LiteralPath $p -File -Recurse -ErrorAction Stop)
+            $rows=foreach($f in $files){@{path=$f.FullName.Substring($p.Length).TrimStart('\');bytes=$f.Length;sha256=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}}
+            $name='host-tool-'+$inventory.Count+'.json'
+            $rows|Sort-Object path|ConvertTo-Json -Depth 4 -Compress|Set-Content -LiteralPath (Join-Path $root $name) -Encoding utf8
+            $inventory+=@{root=$p;present=$true;files=$files.Count;bytes=($files|Measure-Object -Property Length -Sum).Sum;manifest=$name;manifest_sha256=(Get-FileHash -LiteralPath (Join-Path $root $name) -Algorithm SHA256).Hash.ToLowerInvariant()}
+          }
+          $info.tool_roots=$inventory
+          $info.host_os_full_payload_sealed=$false
+          $info|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $root 'receipt.json') -Encoding utf8
+          Write-Host 'HOST_CAPABILITY_INVENTORY_COMPLETED_NOT_GLOBAL_ADMISSION'
+      - name: Retain private host capability evidence and manifests
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try{
+            $root=Join-Path $env:RUNNER_TEMP 'cr001-host-inventory'
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $base="https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2/contents/staging/evidence/cr001-python-hosted/host-preflight/$id"
+            foreach($f in Get-ChildItem -LiteralPath $root -File){
+              # Preserve large manifests in bounded parts, no public artifact.
+              $b=[IO.File]::ReadAllBytes($f.FullName)
+              $count=[Math]::Max(1,[Math]::Ceiling($b.Length/650000))
+              for($i=0;$i -lt $count;$i++){
+                $start=$i*650000;$length=[Math]::Min(650000,$b.Length-$start)
+                $part=[byte[]]::new($length);[Array]::Copy($b,$start,$part,0,$length)
+                $name=if($count -eq 1){$f.Name}else{$f.Name+('.part{0:D3}' -f ($i+1))}
+                $data=[Convert]::ToBase64String($part)
+                $body=@{message="evidence: host tool inventory $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+                $uri="$base/$name"
+                for($n=1;$n -le 5;$n++){try{$null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body;break}catch{if($n -eq 5){throw};Start-Sleep -Seconds (2*$n)}}
+                $r=Invoke-RestMethod -Uri "${uri}?ref=cr001-python-hosted-evidence-20261128" -Headers $h
+                if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Manifest part readback mismatch'}
+              }
+            }
+            Write-Host 'PRIVATE_HOST_CAPABILITY_EVIDENCE_RETAINED'
+          }catch{Write-Host 'HOST_INVENTORY_RETENTION_HOLD';exit 2}
