@@ -161,7 +161,7 @@ jobs:
           NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
         run: |
           python - <<'PY'
-          import os,json,urllib.request,base64,pathlib
+          import os,json,urllib.request,urllib.error,base64,pathlib,time
           root=pathlib.Path(os.environ['RUNNER_TEMP'])/'cr001-k8s'/'out'
           api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
           h={'Authorization':'Bearer '+os.environ['NEXUS_SOURCE_TOKEN'],'Accept':'application/vnd.github+json'}
@@ -172,7 +172,21 @@ jobs:
           for p in sorted(root.iterdir()):
               if not p.is_file():continue
               b=p.read_bytes();assert len(b)<=650000,'evidence bound'
-              w=req('/contents/staging/evidence/cr001-phase2/kubernetes-role/'+run+'/'+p.name,{'message':'evidence: CR001 Kubernetes role '+run,'branch':'cr001-python-hosted-evidence-20261128','content':base64.b64encode(b).decode()})
-              assert base64.b64decode(req('/git/blobs/'+w['content']['sha'])['content'])==b
+              uri='/contents/staging/evidence/cr001-phase2/kubernetes-role/'+run+'/'+p.name
+              body={'message':'evidence: CR001 Kubernetes role '+run,'branch':'cr001-python-hosted-evidence-20261128','content':base64.b64encode(b).decode()}
+              for attempt in range(6):
+                  try:
+                      w=req(uri,body);blob=w['content']['sha'];break
+                  except urllib.error.HTTPError as e:
+                      if e.code!=409:raise
+                      try:
+                          existing=req(uri+'?ref=cr001-python-hosted-evidence-20261128')
+                          assert base64.b64decode(existing['content'])==b,'existing evidence differs'
+                          blob=existing['sha'];break
+                      except urllib.error.HTTPError as missing:
+                          if missing.code!=404:raise
+                      time.sleep(2*(attempt+1))
+              else:raise RuntimeError('retention conflicts exhausted')
+              assert base64.b64decode(req('/git/blobs/'+blob)['content'])==b
           assert json.loads((root/'receipt.json').read_text())['passed'] is True
           PY
