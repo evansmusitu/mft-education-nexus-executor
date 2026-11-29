@@ -55,7 +55,7 @@ jobs:
               $p=Join-Path $runtime $name
               if(-not(Test-Path -LiteralPath $p -PathType Leaf)){throw 'Runtime executable missing'}
               $ruleName="CR001-$env:GITHUB_RUN_ID-$name"
-              New-NetFirewallRule -Name $ruleName -DisplayName $ruleName -Direction Outbound -Program $p -Action Block -RemoteAddress @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::/0') -Profile Any | Out-Null
+              New-NetFirewallRule -Name $ruleName -DisplayName $ruleName -Direction Outbound -Program $p -Action Block -RemoteAddress @('1.0.0.0/8','2.0.0.0/7','4.0.0.0/6','8.0.0.0/5','16.0.0.0/4','32.0.0.0/3','64.0.0.0/3','96.0.0.0/4','112.0.0.0/5','120.0.0.0/6','124.0.0.0/7','126.0.0.0/8','128.0.0.0/1','2000::/3','fc00::/7','fe80::/10','ff00::/8') -Profile Any | Out-Null
               $rules+= $ruleName
               $rule=Get-NetFirewallRule -Name $ruleName
               if($rule.Enabled -ne 'True' -or $rule.Action -ne 'Block'){throw 'Firewall rule readback'}
