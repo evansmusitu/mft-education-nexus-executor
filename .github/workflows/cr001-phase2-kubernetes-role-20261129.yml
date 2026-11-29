@@ -1,0 +1,175 @@
+name: CR001 Phase 2 Kubernetes OCI and secret-reference role
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-phase2-kubernetes-role-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Qualify actual disposable Kubernetes OCI Service NetworkPolicy PVC and reference injection
+        shell: bash
+        run: |
+          set -euo pipefail
+          R="$RUNNER_TEMP/cr001-k8s"; mkdir -p "$R/out"; cd "$R"
+          cat > probe.sh <<'BASH'
+          set -euo pipefail
+          R="$RUNNER_TEMP/cr001-k8s"; cd "$R"; export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+          NS=cr001-role-qualification
+          ver='v1.36.4+k3s1'
+          curl -fLsS --retry 2 --max-time 120 "https://github.com/k3s-io/k3s/releases/download/$ver/k3s" -o k3s
+          echo '835873f37245fc615f547a2fe2af9402a347875f13fa64a1f136de644955ea3f  k3s' | sha256sum -c
+          chmod +x k3s
+          sudo install -m755 k3s /usr/local/bin/cr001-k3s
+          docker pull busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+          docker pull registry:2
+          docker image inspect registry:2 --format '{{json .RepoDigests}}' > out/registry-image.json
+          REG=$(docker image inspect registry:2 --format '{{index .RepoDigests 0}}')
+          docker run -d --name cr001-registry -p 127.0.0.1:5000:5000 "$REG"
+          cat > Dockerfile <<'EOF'
+          FROM busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+          RUN mkdir -p /www && echo mft-cr001-role-ok >/www/index.html
+          CMD ["httpd","-f","-p","8080","-h","/www"]
+          EOF
+          docker build --network none --pull=false -t 127.0.0.1:5000/cr001-probe:qualification .
+          docker push 127.0.0.1:5000/cr001-probe:qualification | tee out/push.log
+          DIGEST=$(grep -oE 'digest: sha256:[a-f0-9]{64}' out/push.log | tail -1 | awk '{print $2}')
+          test -n "$DIGEST"; printf '%s\n' "$DIGEST" >out/probe-digest.txt
+          sudo mkdir -p /etc/rancher/k3s
+          printf 'mirrors:\n  "127.0.0.1:5000":\n    endpoint:\n      - "http://127.0.0.1:5000"\n' | sudo tee /etc/rancher/k3s/registries.yaml >/dev/null
+          sudo nohup /usr/local/bin/cr001-k3s server --disable traefik --disable servicelb --disable metrics-server --write-kubeconfig-mode 644 > "$R/k3s.log" 2>&1 </dev/null &
+          K=(/usr/local/bin/cr001-k3s kubectl)
+          for i in $(seq 1 90); do if "${K[@]}" get nodes >/dev/null 2>&1; then break; fi; sleep 2; done
+          "${K[@]}" wait --for=condition=Ready nodes --all --timeout=180s
+          "${K[@]}" get nodes -o json >out/nodes.json
+          "${K[@]}" create namespace "$NS"
+          cat > role.yaml <<EOF
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata: {name: state}
+          spec:
+            accessModes: [ReadWriteOnce]
+            storageClassName: local-path
+            resources: {requests: {storage: 32Mi}}
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: {name: server}
+          spec:
+            replicas: 1
+            selector: {matchLabels: {app: server}}
+            template:
+              metadata: {labels: {app: server}}
+              spec:
+                automountServiceAccountToken: false
+                containers:
+                  - name: server
+                    image: 127.0.0.1:5000/cr001-probe@$DIGEST
+                    ports: [{containerPort: 8080}]
+                    volumeMounts: [{name: state, mountPath: /state}]
+                volumes: [{name: state, persistentVolumeClaim: {claimName: state}}]
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata: {name: server}
+          spec:
+            selector: {app: server}
+            ports: [{port: 8080, targetPort: 8080}]
+          ---
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata: {name: server-ingress}
+          spec:
+            podSelector: {matchLabels: {app: server}}
+            policyTypes: [Ingress]
+            ingress:
+              - from: [{podSelector: {matchLabels: {allowed: "yes"}}}]
+                ports: [{protocol: TCP, port: 8080}]
+          EOF
+          "${K[@]}" -n "$NS" apply -f role.yaml
+          "${K[@]}" -n "$NS" rollout status deployment/server --timeout=180s
+          "${K[@]}" -n "$NS" wait --for=jsonpath='{.status.phase}'=Bound pvc/state --timeout=90s
+          for c in allowed denied; do
+            label=no; [ "$c" != allowed ] || label=yes
+            "${K[@]}" -n "$NS" run "$c" --image="127.0.0.1:5000/cr001-probe@$DIGEST" --labels="allowed=$label" --restart=Never --command -- sleep 600
+            "${K[@]}" -n "$NS" wait --for=condition=Ready "pod/$c" --timeout=90s
+          done
+          "${K[@]}" -n "$NS" exec allowed -- wget -qO- -T 10 http://server:8080 | tee out/service.txt
+          grep -qx mft-cr001-role-ok out/service.txt
+          # Wait until policy is enforced; never interpret DNS failure as policy denial.
+          IP=$("${K[@]}" -n "$NS" get service server -o jsonpath='{.spec.clusterIP}')
+          "${K[@]}" -n "$NS" exec allowed -- wget -qO- -T 10 "http://$IP:8080" | grep -qx mft-cr001-role-ok
+          if "${K[@]}" -n "$NS" exec denied -- wget -qO- -T 5 "http://$IP:8080" >out/denied.log 2>&1; then echo 'network policy did not deny'; exit 2; fi
+          "${K[@]}" -n "$NS" exec deploy/server -- sh -c 'printf durable-cr001 >/state/proof'
+          old=$("${K[@]}" -n "$NS" get pod -l app=server -o jsonpath='{.items[0].metadata.uid}')
+          "${K[@]}" -n "$NS" delete pod -l app=server --wait=true
+          "${K[@]}" -n "$NS" rollout status deployment/server --timeout=180s
+          new=$("${K[@]}" -n "$NS" get pod -l app=server -o jsonpath='{.items[0].metadata.uid}')
+          test "$old" != "$new"
+          "${K[@]}" -n "$NS" exec deploy/server -- cat /state/proof >out/pvc.txt
+          grep -qx durable-cr001 out/pvc.txt
+          # All values here are disposable synthetic fixtures. Never contact a production secret store.
+          "${K[@]}" -n "$NS" create secret generic mft-education-runtime-secrets --from-literal=oidc-client-secret=fixture-oidc --from-literal=aws-access-key-id=fixture-access --from-literal=aws-secret-access-key=fixture-secret --from-literal=paynow-integration-id=12345
+          cat > refs.yaml <<EOF
+          apiVersion: v1
+          kind: Pod
+          metadata: {name: refs}
+          spec:
+            restartPolicy: Never
+            automountServiceAccountToken: false
+            containers:
+              - name: check
+                image: 127.0.0.1:5000/cr001-probe@$DIGEST
+                command: ["sh","-ec"]
+                args: ['test "\$OIDC_CLIENT_SECRET" = fixture-oidc; test "\$AWS_ACCESS_KEY_ID" = fixture-access; test "\$AWS_SECRET_ACCESS_KEY" = fixture-secret; test "\$PAYNOW_INTEGRATION_ID" = 12345; echo reference-injection-pass']
+                env:
+                  - name: OIDC_CLIENT_SECRET
+                    valueFrom: {secretKeyRef: {name: mft-education-runtime-secrets, key: oidc-client-secret, optional: true}}
+                  - name: AWS_ACCESS_KEY_ID
+                    valueFrom: {secretKeyRef: {name: mft-education-runtime-secrets, key: aws-access-key-id, optional: true}}
+                  - name: AWS_SECRET_ACCESS_KEY
+                    valueFrom: {secretKeyRef: {name: mft-education-runtime-secrets, key: aws-secret-access-key, optional: true}}
+                  - name: PAYNOW_INTEGRATION_ID
+                    valueFrom: {secretKeyRef: {name: mft-education-runtime-secrets, key: paynow-integration-id, optional: true}}
+          EOF
+          "${K[@]}" -n "$NS" apply -f refs.yaml
+          "${K[@]}" -n "$NS" wait --for=jsonpath='{.status.phase}'=Succeeded pod/refs --timeout=90s
+          "${K[@]}" -n "$NS" logs refs | tee out/refs.txt
+          grep -qx reference-injection-pass out/refs.txt
+          "${K[@]}" -n "$NS" get pvc,statefulset,deployment,service,networkpolicy,pods -o json >out/resources.json
+          python - <<'PY'
+          import json,pathlib,os
+          r=pathlib.Path('out');j={'schema':'mft.nexus.cr001.phase2.kubernetes_role.v1','passed':True,'run_id':os.environ['GITHUB_RUN_ID'],'k3s_version':'v1.36.4+k3s1','k3s_sha256':'835873f37245fc615f547a2fe2af9402a347875f13fa64a1f136de644955ea3f','official_historical_pin_matched':True,'registry_image':json.loads((r/'registry-image.json').read_text()),'probe_image_digest':(r/'probe-digest.txt').read_text().strip(),'node_ready':True,'oci_push_pull':True,'service_exercised':True,'networkpolicy_allowed_and_denied':True,'pvc_persisted_across_replacement':True,'synthetic_reference_injection_passed':True,'production_secrets_used':False,'full_product_deployed':False,'production_authorized':False}
+          (r/'receipt.json').write_text(json.dumps(j,indent=2)+'\n')
+          PY
+          BASH
+          set +e
+          bash probe.sh >out/execution.log 2>&1; rc=$?
+          set -e
+          if [ ! -f out/receipt.json ]; then printf '{"passed":false,"exit_code":%s,"production_authorized":false}\n' "$rc" >out/receipt.json; fi
+          echo "KUBERNETES_ROLE_EXIT=$rc"
+      - name: Retain bounded private evidence and read back
+        if: ${{ always() && !cancelled() }}
+        shell: bash
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request,base64,pathlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'cr001-k8s'/'out'
+          api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          h={'Authorization':'Bearer '+os.environ['NEXUS_SOURCE_TOKEN'],'Accept':'application/vnd.github+json'}
+          run=os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT']
+          def req(path,body=None):
+              with urllib.request.urlopen(urllib.request.Request(api+path,headers={**h,'Content-Type':'application/json'},data=json.dumps(body).encode() if body else None,method='PUT' if body else 'GET'),timeout=60) as r:return json.load(r)
+          assert req('')['private']
+          for p in sorted(root.iterdir()):
+              if not p.is_file():continue
+              b=p.read_bytes();assert len(b)<=650000,'evidence bound'
+              w=req('/contents/staging/evidence/cr001-phase2/kubernetes-role/'+run+'/'+p.name,{'message':'evidence: CR001 Kubernetes role '+run,'branch':'cr001-python-hosted-evidence-20261128','content':base64.b64encode(b).decode()})
+              assert base64.b64decode(req('/git/blobs/'+w['content']['sha'])['content'])==b
+          assert json.loads((root/'receipt.json').read_text())['passed'] is True
+          PY
