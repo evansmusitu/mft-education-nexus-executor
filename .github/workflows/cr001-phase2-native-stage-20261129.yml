@@ -1,0 +1,131 @@
+name: CR001 Phase 2 native runtime staging and SignTool qualification
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-phase2-native-stage-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - name: Retrieve pinned inputs
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-phase2-native'
+          New-Item -ItemType Directory -Path $root|Out-Null
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+          if((Invoke-RestMethod -Uri $api -Headers $h).private -ne $true){throw 'Private repository required'}
+          function Fetch($path,$ref,$blob,$dest){
+            $r=Invoke-RestMethod -Uri "$api/contents/${path}?ref=$ref" -Headers $h
+            if($r.sha -ne $blob){throw 'Git blob mismatch'}
+            [IO.File]::WriteAllBytes($dest,[Convert]::FromBase64String($r.content))
+          }
+          Fetch 'staging/evidence/cr001-phase2/native_stage_probe_v1.py' '9e5b6aa77107d2df3b1ac51620739d06c7aabf14' 'f630839593efe44fa5e2b9e70a950b7e2dd343c8' (Join-Path $root 'probe.py')
+          Fetch 'staging/evidence/cr001-python-hosted/sealed-rebuild/46270578342-1/authority-derived.py' '600528c0a0e0081301d15230c63d5f741966928e' '280e52a0ef17946dfe90331386ca9824b630d216' (Join-Path $root 'authority.py')
+          $b=[Text.StringBuilder]::new()
+          $parts=@('2fe214a713e977eeffb5ce37180775aeb2716de4','4b2268585f438696fc54303cf3039a0a6af4dff3','c30b9d51aae86c527e7cbd9086971c5b6a2a9784')
+          for($i=1;$i -le 3;$i++){
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/canonical-sidecar-source.part$i.b64?ref=5f2b5b2e9e555b6bebf358d35943533cc14e4ea1" -Headers $h
+            if($r.sha -ne $parts[$i-1]){throw 'Source blob mismatch'}
+            $null=$b.Append([Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r.content)).Trim())
+          }
+          [IO.File]::WriteAllBytes((Join-Path $root 'source.zip'),[Convert]::FromBase64String($b.ToString()))
+          $h.Accept='application/octet-stream'
+          foreach($a in @(@{id=808661281;name='evidence.zip';sha='1a38c212e4633924ab666af426be1c8a8ee097a08ef9f3a2a02a0d2a187dbe5f'},@{id=546192327;name='native.zip';sha='03a5148acf8f7b7d07d116ec76980162280aacbd3a3acf997522d3b028237350'},@{id=805819054;name='python.zip';sha='ab6b17d6aeb37099a2f156676ea1b7b9bf93b57a8fe6a909d7e8ca032eaac554'})){
+            $p=Join-Path $root $a.name
+            Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $h -OutFile $p -TimeoutSec 600
+            if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.sha){throw 'Archive digest mismatch'}
+          }
+      - name: Exercise canonical runtime staging and actual staged sidecar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-phase2-native'
+          $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          & $py -I (Join-Path $root 'probe.py') $root
+          if($LASTEXITCODE -ne 0){Write-Host 'NATIVE_STAGE_HOLD'}
+          exit 0
+      - name: Qualify selected SignTool on signed and unsigned executables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-phase2-native'
+          $out=Join-Path $root 'out'
+          $r=@{schema='mft.nexus.cr001.phase2.signtool.v1';passed=$false;production_authorized=$false;real_signing_certificate_qualified=$false;timestamp_qualified=$false;test_certificate_only=$true}
+          $cert=$null
+          try{
+            $p="${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
+            if(-not(Test-Path -LiteralPath $p)){throw 'Selected SDK tool missing'}
+            $r.path=$p;$r.sha256=(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant();$r.version=(Get-Item -LiteralPath $p).VersionInfo.FileVersion
+            $sig=Get-AuthenticodeSignature -FilePath $p
+            if($sig.Status -ne 'Valid'){throw 'Microsoft SignTool signature not valid'}
+            $r.vendor_signature_valid=$true
+            & $p verify /pa /all /v $p *> (Join-Path $out 'signtool-vendor.log')
+            if($LASTEXITCODE -ne 0){throw 'Vendor verify failed'}
+            $r.vendor_verify_exit=0
+            $core=Join-Path $root 'core.exe'
+            & $p verify /pa /all /v $core *> (Join-Path $out 'signtool-unsigned.log')
+            if($LASTEXITCODE -eq 0){throw 'Unsigned negative not rejected'}
+            $r.unsigned_rejected=$true
+            $fixture=Join-Path $root 'test-signing-fixture.exe'
+            Copy-Item -LiteralPath $core -Destination $fixture
+            $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=CR001 disposable tool exercise only' -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
+            & $p sign /sha1 $cert.Thumbprint /fd SHA256 $fixture *> (Join-Path $out 'signtool-fixture.log')
+            if($LASTEXITCODE -ne 0){throw 'Test signing failed'}
+            $s=Get-AuthenticodeSignature -FilePath $fixture
+            if($s.SignerCertificate.Thumbprint -ne $cert.Thumbprint){throw 'Test signature not bound'}
+            $r.fixture_sign_exit=0;$r.fixture_signature_bound=$true
+            $r.fixture_untrusted=($s.Status -ne 'Valid')
+            if(-not $r.fixture_untrusted){throw 'Unexpected trust of test signer'}
+            $r.original_core_unchanged=((Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash.ToLowerInvariant() -eq '88ee102be22762ab6b4a9fe33eef986740bfc31e050526a1be63bceccd7419ff')
+            if(-not $r.original_core_unchanged){throw 'Original mutated'}
+            $r.passed=$true
+          }catch{$r.error=$_.Exception.Message}
+          finally{if($cert){Remove-Item -LiteralPath ("Cert:\CurrentUser\My\"+$cert.Thumbprint) -DeleteKey -ErrorAction Stop};$r|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $out 'signtool-receipt.json') -Encoding utf8}
+          exit 0
+      - name: Retain and read back private evidence
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-phase2-native';$out=Join-Path $root 'out'
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+          $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          function Retain($f){
+            $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+            $uri="$api/contents/staging/evidence/cr001-phase2/native-stage/$id/$($f.Name)"
+            $body=@{message="evidence: Phase 2 native staging $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+            $w=Invoke-RestMethod -Uri $uri -Method Put -Headers $h -ContentType 'application/json' -Body $body
+            $b=Invoke-RestMethod -Uri "$api/git/blobs/$($w.content.sha)" -Headers $h
+            if([Convert]::ToBase64String([Convert]::FromBase64String($b.content)) -cne $data){throw 'Readback mismatch'}
+          }
+          foreach($f in Get-ChildItem -LiteralPath $out -File|Where-Object {$_.Extension -ne '.zip' -and $_.Length -lt 650000}){Retain $f}
+          $j=Get-Content -LiteralPath (Join-Path $out 'native-stage-receipt.json') -Raw|ConvertFrom-Json
+          $sig=Get-Content -LiteralPath (Join-Path $out 'signtool-receipt.json') -Raw|ConvertFrom-Json
+          if($j.passed -eq $true){
+            $p=Join-Path $out 'staged-runtime.zip'
+            $body=@{tag_name="cr001-phase2-stage-$id";target_commitish='9e5b6aa77107d2df3b1ac51620739d06c7aabf14';name="CR001 unsigned staged runtime $id";draft=$true;prerelease=$true;body='Unsigned engineering payload only; not production or installer approval.'}|ConvertTo-Json
+            $rel=Invoke-RestMethod -Uri "$api/releases" -Method Post -Headers $h -ContentType 'application/json' -Body $body
+            if($rel.draft -ne $true){throw 'Draft boundary'}
+            $a=Invoke-RestMethod -Uri ($rel.upload_url.Split('{')[0]+'?name=staged-runtime.zip') -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile $p -TimeoutSec 600
+            if($a.digest -ne "sha256:$($j.archive_sha256)" -or $a.size -ne $j.archive_bytes){throw 'Asset metadata mismatch'}
+            $dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+            $back=Join-Path $root 'readback.zip'
+            Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $dh -OutFile $back -TimeoutSec 600
+            if((Get-FileHash -LiteralPath $back -Algorithm SHA256).Hash.ToLowerInvariant() -ne $j.archive_sha256){throw 'Asset readback mismatch'}
+            @{asset_id=$a.id;release_id=$rel.id;sha256=$j.archive_sha256;bytes=$a.size;readback_matched=$true;private=$true;draft=$true;production_authorized=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $out 'retention.json') -Encoding utf8
+            Retain (Get-Item -LiteralPath (Join-Path $out 'retention.json'))
+          }
+          if($j.passed -ne $true -or $sig.passed -ne $true){exit 2}
+          Write-Host 'PHASE2_NATIVE_EVIDENCE_RETAINED_NO_AUTOMATIC_ADMISSION'
