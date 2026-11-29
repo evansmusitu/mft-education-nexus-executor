@@ -22,8 +22,8 @@ jobs:
           $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
           $stage='source'
           try {
-            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/audit_native_integration_v2.py?ref=5ce6134f18b101940bd243f4229cd07b2aefb3ce" -Headers $h
-            if($r.sha -ne '0971f5c460d6864b19abb703aa12d4c2118437f8'){throw 'Code blob mismatch'}
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/audit_native_integration_v3.py?ref=b8fb3e3d192919625cf48e080bbc2177a2bf0bd6" -Headers $h
+            if($r.sha -ne 'fec749e24a6b890fdcbc19c97afa1afe594d72c5'){throw 'Code blob mismatch'}
             [IO.File]::WriteAllBytes((Join-Path $root 'audit.py'),[Convert]::FromBase64String($r.content))
             $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/canonical-native-source.zip.b64?ref=111ce85ade4f8f2c941b6c5b1187a33ebef5675b" -Headers $h
             if($r.sha -ne '90e2dab7861f09e52ca2c678bee6f59122d212fb'){throw 'Source blob mismatch'}
@@ -44,6 +44,10 @@ jobs:
               Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $dh -OutFile $p -TimeoutSec 600
               if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.sha -or (Get-Item -LiteralPath $p).Length -ne $a.bytes){throw 'Asset identity mismatch'}
             }
+            $stage='declared-tokio-macros'
+            $p=Join-Path $root 'tokio-macros-2.5.0.crate'
+            Invoke-WebRequest -Uri 'https://static.crates.io/crates/tokio-macros/tokio-macros-2.5.0.crate' -OutFile $p -TimeoutSec 120
+            if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne '6e06d43f1345a3bcd39f6a56dbb7dcab2ba47e68e8ac134855e7e2bdbaf8cab8'){throw 'Declared new crate digest mismatch'}
             Write-Host 'ALL_DECLARED_NATIVE_INPUTS_VERIFIED'
           } catch {Write-Host ('NATIVE_ACQUISITION_HOLD_'+$stage);exit 2}
       - name: Rehydrate and exercise original tools and check actual app source offline
