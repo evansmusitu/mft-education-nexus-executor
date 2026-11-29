@@ -108,47 +108,81 @@ jobs:
           $ErrorActionPreference='Stop'
           $root=Join-Path $env:RUNNER_TEMP 'cr001-isolated-rebuild'
           $out=Join-Path $root 'out'
-          if(-not(Test-Path -LiteralPath $out)){throw 'No replay evidence'}
           $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
           $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
           $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           $base="$api/contents/staging/evidence/cr001-python-hosted/sealed-rebuild/$id"
-          function Retain($name,[byte[]]$bytes){
+          $stage='initialization'
+          function Hash($p){(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()}
+          function RetainText($name,[byte[]]$bytes){
+            if($bytes.Length -eq 0 -or $bytes.Length -gt 650000){throw 'Nonempty bounded receipt required'}
             $data=[Convert]::ToBase64String($bytes)
-            $body=@{message="evidence: isolated source rebuild $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+            $body=@{message="evidence: sealed isolated source rebuild $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
             $uri="$base/$name"
-            for($i=1;$i -le 5;$i++){try{$null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body;break}catch{if($i -eq 5){throw};Start-Sleep -Seconds (2*$i)}}
-            $r=Invoke-RestMethod -Uri ($uri+'?ref=cr001-python-hosted-evidence-20261128') -Headers $h
-            if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Evidence readback'}
+            $w=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body
+            $blob=$w.content.sha
+            if($blob -notmatch '^[0-9a-f]{40}$'){throw 'Missing receipt blob identity'}
+            $q=Invoke-RestMethod -Uri "$api/git/blobs/$blob" -Headers $h
+            if([Convert]::ToBase64String([Convert]::FromBase64String($q.content)) -cne $data){throw 'Immutable receipt readback mismatch'}
           }
-          foreach($f in Get-ChildItem -LiteralPath $out -File -Recurse|Where-Object {$_.Extension -ne '.exe'}){
-            if($f.Length -gt 20000000){throw 'Evidence log bound'}
-            $n=$f.FullName.Substring($out.Length).TrimStart('\').Replace('\','/')
-            $b=[IO.File]::ReadAllBytes($f.FullName)
-            $count=[Math]::Max(1,[Math]::Ceiling($b.Length/650000))
-            for($i=0;$i -lt $count;$i++){
-              $len=[Math]::Min(650000,$b.Length-$i*650000);$part=[byte[]]::new($len);[Array]::Copy($b,$i*650000,$part,0,$len)
-              $name=if($count -eq 1){$n}else{$n+('.part{0:D3}' -f ($i+1))}
-              Retain $name $part
+          try{
+            if(-not(Test-Path -LiteralPath (Join-Path $out 'receipt.json') -PathType Leaf)){throw 'No replay evidence'}
+            if((Invoke-RestMethod -Uri $api -Headers $h).private -ne $true){throw 'Private boundary'}
+            $j=Get-Content -LiteralPath (Join-Path $out 'receipt.json') -Raw|ConvertFrom-Json
+            $stage='complete-evidence-manifest'
+            $rows=@(Get-ChildItem -LiteralPath $out -File -Recurse -Force|Sort-Object FullName|ForEach-Object {
+              if($_.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unexpected evidence alias'}
+              @{path=$_.FullName.Substring($out.Length).TrimStart('\').Replace('\','/');bytes=$_.Length;sha256=(Hash $_.FullName)}
+            })
+            if($rows.Count -eq 0 -or ($rows|Measure-Object -Property bytes -Sum).Sum -gt 536870912){throw 'Evidence archive bound'}
+            if($j.passed -eq $true){
+              foreach($n in @('build/rebuilt-core.exe','build/rebuilt-kernel.exe','build/input-manifest.json','build/guest-receipt.json','build/host-boundary.json','build/python-role-evidence.zip','build/sidecar-receipt.json','build/native-receipt.json','build/staged-inputs.json','accept/input-manifest.json','accept/guest-receipt.json','accept/host-boundary.json','accept/acceptance/successor-acceptance.json','tool-reverification.json')){
+                if(@($rows|Where-Object {$_.path -ceq $n}).Count -ne 1){throw ('Required evidence missing: '+$n)}
+              }
+              if((Hash (Join-Path $out 'build/rebuilt-core.exe')) -ne $j.rebuilt_core_sha256 -or (Hash (Join-Path $out 'build/rebuilt-kernel.exe')) -ne $j.rebuilt_native_sha256){throw 'Output identity'}
             }
-          }
-          $j=Get-Content -LiteralPath (Join-Path $out 'receipt.json') -Raw|ConvertFrom-Json
-          if($j.passed -ne $true){exit 2}
-          if((Invoke-RestMethod -Uri $api -Headers $h).private -ne $true){throw 'Private boundary'}
-          $body=@{tag_name="cr001-isolated-rebuild-$id";target_commitish='2fef7ffd155ea0e86aa356def56c00a5b326e38a';name="CR001 isolated engineering rebuild $id";body='Unsigned engineering binaries only; no production or Phase 2 admission.';draft=$true;prerelease=$true}|ConvertTo-Json -Compress
-          $rel=Invoke-RestMethod -Uri "$api/releases" -Method Post -Headers $h -ContentType 'application/json' -Body $body
-          if($rel.draft -ne $true){throw 'Draft boundary'}
-          $assets=@()
-          foreach($name in @('rebuilt-core.exe','rebuilt-kernel.exe')){
-            $file=Join-Path $out ('build/'+$name);$hash=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            $upload=$rel.upload_url.Split('{')[0]+"?name=$name"
-            $a=Invoke-RestMethod -Uri $upload -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile $file -TimeoutSec 600
-            if($a.digest -ne "sha256:$hash" -or $a.size -ne (Get-Item -LiteralPath $file).Length){throw 'Rebuilt binary metadata'}
-            $back=Join-Path $root ('readback-'+$name);$dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+            $manifest=@{schema='mft.nexus.cr001.complete_rebuild_evidence_manifest.v1';run_id=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;files=$rows}|ConvertTo-Json -Depth 8
+            [IO.File]::WriteAllText((Join-Path $out 'EVIDENCE_MANIFEST.json'),$manifest,[Text.UTF8Encoding]::new($false))
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $archive=Join-Path $root 'complete-rebuild-evidence.zip'
+            [IO.Compression.ZipFile]::CreateFromDirectory($out,$archive,[IO.Compression.CompressionLevel]::Optimal,$false)
+            $digest=Hash $archive
+            $size=(Get-Item -LiteralPath $archive).Length
+            $stage='private-draft-release'
+            $body=@{tag_name="cr001-isolated-rebuild-$id";target_commitish='2fef7ffd155ea0e86aa356def56c00a5b326e38a';name="CR001 isolated engineering rebuild $id";body='Complete unsigned engineering evidence, including negative results where applicable. Not production or Phase 2 admission.';draft=$true;prerelease=$true}|ConvertTo-Json -Compress
+            $rel=Invoke-RestMethod -Uri "$api/releases" -Method Post -Headers $h -ContentType 'application/json' -Body $body
+            if($rel.draft -ne $true){throw 'Draft boundary'}
+            $stage='archive-upload'
+            $upload=$rel.upload_url.Split('{')[0]+'?name=complete-rebuild-evidence.zip'
+            $a=Invoke-RestMethod -Uri $upload -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile $archive -TimeoutSec 600
+            if($a.digest -ne "sha256:$digest" -or $a.size -ne $size){throw 'Archive asset metadata'}
+            $stage='archive-download-readback'
+            $back=Join-Path $root 'complete-readback.zip'
+            $dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
             Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $dh -OutFile $back -TimeoutSec 600
-            if((Get-FileHash -LiteralPath $back -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash){throw 'Rebuilt binary readback'}
-            $assets+=@{name=$name;id=$a.id;bytes=$a.size;sha256=$hash;readback_matched=$true}
-          }
-          $ret=@{release_id=$rel.id;private=$true;draft=$true;signed=$false;approved=$false;assets=$assets}|ConvertTo-Json -Depth 8
-          Retain 'retention.json' ([Text.Encoding]::UTF8.GetBytes($ret))
-          Write-Host 'PRIVATE_REBUILT_ARTIFACTS_RETAINED_NO_AUTOMATIC_ADMISSION'
+            if((Hash $back) -ne $digest -or (Get-Item -LiteralPath $back).Length -ne $size){throw 'Archive readback'}
+            $stage='readback-member-verification'
+            $z=[IO.Compression.ZipFile]::OpenRead($back)
+            try{
+              $files=@($z.Entries|Where-Object {$_.Name})
+              if($files.Count -ne $rows.Count+1){throw 'Archive member cardinality'}
+              foreach($row in $rows){
+                $e=@($files|Where-Object {$_.FullName.Replace('\','/') -ceq $row.path})
+                if($e.Count -ne 1 -or $e[0].Length -ne $row.bytes){throw 'Archive member identity'}
+                $stream=$e[0].Open();try{$sha=[Security.Cryptography.SHA256]::Create();try{$hash=[Convert]::ToHexString($sha.ComputeHash($stream)).ToLowerInvariant()}finally{$sha.Dispose()}}finally{$stream.Dispose()}
+                if($hash -cne $row.sha256){throw 'Archive member digest'}
+              }
+              $e=$z.GetEntry('EVIDENCE_MANIFEST.json');if($null -eq $e){throw 'Archive manifest absent'}
+              $stream=$e.Open();try{$sha=[Security.Cryptography.SHA256]::Create();try{$mh=[Convert]::ToHexString($sha.ComputeHash($stream)).ToLowerInvariant()}finally{$sha.Dispose()}}finally{$stream.Dispose()}
+              if($mh -ne (Hash (Join-Path $out 'EVIDENCE_MANIFEST.json'))){throw 'Archive manifest mismatch'}
+            }finally{$z.Dispose()}
+            $stage='primary-receipts'
+            foreach($name in @('receipt.json','tool-reverification.json','build/input-manifest.json','build/guest-receipt.json','build/host-boundary.json','build/python-role-receipt.json','build/sidecar-receipt.json','build/native-receipt.json','build/staged-inputs.json','accept/input-manifest.json','accept/guest-receipt.json','accept/host-boundary.json','accept/acceptance/receipt.json','accept/acceptance/successor-acceptance.json','authority-derived.py')){
+              $file=Join-Path $out $name
+              if(Test-Path -LiteralPath $file -PathType Leaf){RetainText $name ([IO.File]::ReadAllBytes($file))}
+            }
+            $ret=@{schema='mft.nexus.cr001.complete_rebuild_retention.v2';release_id=$rel.id;asset_id=$a.id;private=$true;draft=$true;signed=$false;approved=$false;archive_sha256=$digest;archive_bytes=$size;manifest_sha256=$mh;member_count=$rows.Count;all_members_readback_verified=$true;readback_matched=$true;build_and_acceptance_passed=$j.passed;rebuilt_core_sha256=$j.rebuilt_core_sha256;rebuilt_native_sha256=$j.rebuilt_native_sha256;global_cleanroom_pass=$false;phase2_admitted=$false}|ConvertTo-Json -Depth 8
+            RetainText 'retention.json' ([Text.Encoding]::UTF8.GetBytes($ret))
+            if($j.passed -ne $true){exit 2}
+            Write-Host 'COMPLETE_PRIVATE_REBUILD_ARCHIVE_READBACK_PASS_NO_ADMISSION'
+          }catch{Write-Host ('PRIVATE_REBUILD_RETENTION_HOLD_STAGE_'+$stage);throw}
