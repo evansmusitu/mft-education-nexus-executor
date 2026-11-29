@@ -1,0 +1,181 @@
+name: CR001 isolated native import diagnostic
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-isolated-native-import-diagnostic-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  accept:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Acquire only declared retained binary and original native runtime
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-isolated-imports'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+          try {
+            foreach($a in @(
+              @{id=807959011;name='core.exe';sha='1db8ee660e990da442e940b98f7689ae02a6479652695b505d3fe2258a1edbdf';bytes=37861242},
+              @{id=546192327;name='native.zip';sha='03a5148acf8f7b7d07d116ec76980162280aacbd3a3acf997522d3b028237350';bytes=200225958}
+            )){
+              $p=Join-Path $root $a.name
+              Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $h -OutFile $p -TimeoutSec 600
+              if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.sha -or (Get-Item -LiteralPath $p).Length -ne $a.bytes){throw 'Retained identity mismatch'}
+            }
+            $h.Accept='application/vnd.github+json'
+            $base="$api/contents/staging/evidence/cr001-python-hosted"
+            $r=Invoke-RestMethod -Uri "$base/authority_acceptance_successor_v2.py?ref=4f8bcc368dec9d522ea7fdf4863b3244d9110366" -Headers $h
+            if($r.sha -ne 'fa076ddf9e9a7bb6adb7397ff7a53cb266060436'){throw 'Authority driver identity mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'authority.py'),[Convert]::FromBase64String($r.content))
+            $parts=@('2fe214a713e977eeffb5ce37180775aeb2716de4','4b2268585f438696fc54303cf3039a0a6af4dff3','c30b9d51aae86c527e7cbd9086971c5b6a2a9784')
+            $b=[Text.StringBuilder]::new()
+            for($i=1;$i -le 3;$i++){
+              $r=Invoke-RestMethod -Uri "$base/canonical-sidecar-source.part$i.b64?ref=5f2b5b2e9e555b6bebf358d35943533cc14e4ea1" -Headers $h
+              if($r.sha -ne $parts[$i-1]){throw 'Original source blob mismatch'}
+              $null=$b.Append([Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r.content)).Trim())
+            }
+            $p=Join-Path $root 'source.zip'
+            [IO.File]::WriteAllBytes($p,[Convert]::FromBase64String($b.ToString()))
+            if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne '0f8149147dc276597c70dcc7b0fc67c7e7122a9f3d58fd8e2d3077b4a457b7bd'){throw 'Original source digest mismatch'}
+            $dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+            $p=Join-Path $root 'python-payload.zip'
+            Invoke-WebRequest -Uri "$api/releases/assets/805819054" -Headers $dh -OutFile $p -TimeoutSec 600
+            if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'ab6b17d6aeb37099a2f156676ea1b7b9bf93b57a8fe6a909d7e8ca032eaac554'){throw 'Python payload identity'}
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $z=[IO.Compression.ZipFile]::OpenRead($p)
+            try{
+              $e=$z.GetEntry('python-3.12.10-embed-amd64.zip')
+              if($null -eq $e -or $e.Length -ne 11133606){throw 'Embedded runtime member'}
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($e,(Join-Path $root 'embedded.zip'))
+            }finally{$z.Dispose()}
+            if((Get-FileHash -LiteralPath (Join-Path $root 'embedded.zip') -Algorithm SHA256).Hash.ToLowerInvariant() -ne '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3'){throw 'Embedded runtime digest'}
+            $h.Accept='application/vnd.github+json'
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/diagnose_isolated_native_imports.py?ref=1930cd12413ca30d1128c310ffc19546fedfed8c" -Headers $h
+            if($r.sha -ne '732d7da882f3aee6799a2770369b61979c0f1a71'){throw 'Diagnostic identity'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'diagnostic.py'),[Convert]::FromBase64String($r.content))
+            $z=[IO.Compression.ZipFile]::OpenRead((Join-Path $root 'python-payload.zip'))
+            try{
+              $entries=@($z.Entries|Where-Object {$_.FullName -like 'wheelhouse/pefile-2024.8.26-*.whl'})
+              if($entries.Count -ne 1){throw 'Exact pefile wheel missing'}
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0],(Join-Path $root 'pefile.whl'))
+            }finally{$z.Dispose()}
+            if((Get-FileHash -LiteralPath (Join-Path $root 'pefile.whl') -Algorithm SHA256).Hash.ToLowerInvariant() -ne '76f8b485dcd3b1bb8166f1128d395fa3d87af26360c2358fb75b80019b957c6f'){throw 'pefile wheel digest'}
+            $inputs=Join-Path $root 'inputs'
+            New-Item -ItemType Directory -Path $inputs | Out-Null
+            foreach($name in @('core.exe','native.zip','source.zip','authority.py','embedded.zip','pefile.whl','diagnostic.py')){Move-Item -LiteralPath (Join-Path $root $name) -Destination $inputs}
+            Write-Host 'DECLARED_RETAINED_INPUTS_VERIFIED'
+          } catch {Write-Host 'RETAINED_INPUT_HOLD';exit 2}
+      - name: Replay exact governed acceptance in pinned disconnected Windows container
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-isolated-imports'
+          $inputs=Join-Path $root 'inputs';$out=Join-Path $root 'out'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $r=[ordered]@{schema='mft.nexus.cr001.isolated_runtime_replay.v1';run_id=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;passed=$false;global_cleanroom_pass=$false;production_authorized=$false;phase2_admitted=$false;scope='native loader diagnostic only, not product acceptance'}
+          $cid=$null
+          try{
+            $image='sha256:c098b835fc159430a8f2c0bd2d7d5fe832b009a8695cfd8b23c34a2886c87a00'
+            $img=(& docker image inspect $image --format '{{.Id}}'|Out-String).Trim()
+            if($LASTEXITCODE -ne 0 -or $img -ne $image){throw 'Pinned local image unavailable'}
+            $r.image_id=$image
+            $before=@(Get-ChildItem -LiteralPath $inputs -File|ForEach-Object {@{name=$_.Name;bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}}|Sort-Object name)
+            $r.input_manifest=$before
+            $guest=@'
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $work='C:\mft-work';New-Item -ItemType Directory -Path $work|Out-Null
+          function Boundary {
+            $routes=@(Get-NetRoute|Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0','::/0')})
+            $adapters=@(Get-NetAdapter -ErrorAction SilentlyContinue|Where-Object {$_.Status -eq 'Up'})
+            $c=[Net.Sockets.TcpClient]::new()
+            try{$x=$c.ConnectAsync('203.0.113.1',443);$null=$x.Wait(1500);$denied=(-not $c.Connected)}catch{$denied=$true}finally{$c.Dispose()}
+            $secret=[bool](Get-ChildItem Env:|Where-Object {$_.Name -match 'NEXUS_SOURCE_TOKEN|GITHUB_TOKEN|ACTIONS_RUNTIME_TOKEN'})
+            $a=@{default_routes=$routes.Count;active_adapters=$adapters.Count;external_tcp_denied=$denied;transport_environment_present=$secret}
+            if($a.default_routes -ne 0 -or $a.active_adapters -ne 0 -or -not $a.external_tcp_denied -or $a.transport_environment_present){throw 'Isolation boundary failed'}
+            return $a
+          }
+          $g=[ordered]@{passed=$false}
+          try{
+            $g.before=Boundary
+            foreach($name in @('core.exe','native.zip','source.zip','authority.py','embedded.zip','pefile.whl','diagnostic.py')){Copy-Item -LiteralPath ('C:\mft-input\'+$name) -Destination $work}
+            Expand-Archive -LiteralPath (Join-Path $work 'native.zip') -DestinationPath (Join-Path $work 'runtime')
+            if(@(Get-ChildItem -LiteralPath (Join-Path $work 'runtime') -File -Recurse).Count -ne 404){throw 'Native file count'}
+            Copy-Item -LiteralPath (Join-Path $work 'core.exe') -Destination (Join-Path $work 'runtime/mft-nexus-core.exe')
+            Expand-Archive -LiteralPath (Join-Path $work 'embedded.zip') -DestinationPath (Join-Path $work 'python')
+            $py=Join-Path $work 'python/python.exe'
+            if((Get-FileHash -LiteralPath $py -Algorithm SHA256).Hash.ToLowerInvariant() -ne '4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a'){throw 'Embedded Python executable identity'}
+            & $py -I (Join-Path $work 'diagnostic.py') $work *> (Join-Path $work 'runner.log')
+            $rc=$LASTEXITCODE
+            $g.acceptance_exit=$rc
+            if(Test-Path -LiteralPath (Join-Path $work 'out')){Copy-Item -LiteralPath (Join-Path $work 'out') -Destination 'C:\mft-output\acceptance' -Recurse}
+            Copy-Item -LiteralPath (Join-Path $work 'runner.log') -Destination 'C:\mft-output\runner.log'
+            $g.after=Boundary
+            if($rc -ne 0){throw 'Native import diagnostic failed'}
+            $q=Get-Content -LiteralPath 'C:\mft-output\acceptance\receipt.json' -Raw|ConvertFrom-Json
+            if($q.passed -ne $true){throw 'Diagnostic receipt failed'}
+            $g.diagnostic_receipt_sha256=(Get-FileHash -LiteralPath 'C:\mft-output\acceptance\receipt.json' -Algorithm SHA256).Hash.ToLowerInvariant()
+            $g.passed=$true
+          }catch{$g.error=$_.Exception.Message}
+          finally{$g|ConvertTo-Json -Depth 8|Set-Content -LiteralPath 'C:\mft-output\guest-receipt.json' -Encoding utf8}
+          if($g.passed -ne $true){exit 2}
+          '@
+            $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($guest))
+            $cid=(& docker create --pull never --network none --isolation process --mount "type=bind,source=$inputs,target=C:\mft-input,readonly" --mount "type=bind,source=$out,target=C:\mft-output" $image powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded 2> (Join-Path $out 'container-create-error.txt')|Out-String).Trim()
+            if($LASTEXITCODE -ne 0 -or $cid -notmatch '^[a-f0-9]{64}$'){throw 'Isolated container creation rejected'}
+            $inspect=(& docker inspect $cid|Out-String)|ConvertFrom-Json
+            if($inspect.HostConfig.NetworkMode -ne 'none' -or @($inspect.Mounts).Count -ne 2){throw 'Container boundary mismatch'}
+            $in=@($inspect.Mounts|Where-Object {$_.Destination -eq 'C:\mft-input'})
+            if($in.Count -ne 1 -or $in[0].RW -ne $false){throw 'Input mount not read-only'}
+            $r.network_mode='none';$r.mounts=@($inspect.Mounts|Select-Object Source,Destination,RW,Type)
+            $log=& docker start -a $cid 2>&1|Out-String
+            $r.guest_exit=$LASTEXITCODE
+            $log|Set-Content -LiteralPath (Join-Path $out 'container.log') -Encoding utf8
+            $after=@(Get-ChildItem -LiteralPath $inputs -File|ForEach-Object {@{name=$_.Name;bytes=$_.Length;sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}}|Sort-Object name)
+            foreach($a in $before){$b=$after|Where-Object {$_.name -eq $a.name};if($b.sha256 -ne $a.sha256 -or $b.bytes -ne $a.bytes){throw 'Read-only input mutation'}}
+            $r.input_hashes_unchanged=$true
+            $g=Get-Content -LiteralPath (Join-Path $out 'guest-receipt.json') -Raw|ConvertFrom-Json
+            $r.guest=$g
+            if($r.guest_exit -ne 0 -or $g.passed -ne $true){throw 'Isolated runtime replay failed'}
+            $r.passed=$true
+            Write-Host 'ISOLATED_NATIVE_IMPORT_DIAGNOSTIC_COMPLETE'
+          }catch{$r.error=$_.Exception.Message;Write-Host 'ISOLATED_RUNTIME_ACCEPTANCE_HOLD'}
+          finally{
+            if($cid -match '^[a-f0-9]{64}$'){docker rm -f $cid 2>$null|Out-Null}
+            $r|ConvertTo-Json -Depth 20|Set-Content -LiteralPath (Join-Path $out 'receipt.json') -Encoding utf8
+          }
+          exit 0
+      - name: Retain private evidence and enforce result
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try {
+            $out=Join-Path $env:RUNNER_TEMP 'cr001-isolated-imports/out'
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $base="https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2/contents/staging/evidence/cr001-python-hosted/isolated-imports/$id"
+            foreach($f in Get-ChildItem -LiteralPath $out -File -Recurse){
+              if($f.Length -gt 900000){throw 'Log bound'}
+              $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+              $body=@{message="evidence: fresh retained sidecar acceptance $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+              $name=$f.FullName.Substring($out.Length).TrimStart('\').Replace('\','/')
+              $uri="$base/$name"
+              for($i=1;$i -le 5;$i++){try{$null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body;break}catch{if($i -eq 5){throw};Start-Sleep -Seconds (2*$i)}}
+              $r=Invoke-RestMethod -Uri "${uri}?ref=cr001-python-hosted-evidence-20261128" -Headers $h
+              if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Readback mismatch'}
+            }
+            $j=Get-Content -LiteralPath (Join-Path $out 'receipt.json') -Raw|ConvertFrom-Json
+            if($j.passed -ne $true){exit 2}
+            Write-Host 'PRIVATE_GOVERNED_SUCCESSOR_RECEIPT_RETAINED_NO_GLOBAL_ADMISSION'
+          } catch {Write-Host 'SIDECAR_ACCEPTANCE_RETENTION_HOLD';exit 2}
