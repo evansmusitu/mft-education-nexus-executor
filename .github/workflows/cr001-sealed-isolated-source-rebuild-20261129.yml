@@ -68,7 +68,7 @@ jobs:
             Move-Item -LiteralPath (Join-Path $root 'audit.py') -Destination (Join-Path $root 'native-builder.py')
             FetchPinned 'qualify_canonical_sidecar_v5.py' '752e276fefa590d0ae666862abd5f7775c1403db' 'cd409f8510d49b8769f6edb27c89d96fd6e36972' (Join-Path $root 'sidecar-builder.py')
             FetchPinned 'authority_acceptance_successor_v2.py' '4f8bcc368dec9d522ea7fdf4863b3244d9110366' 'fa076ddf9e9a7bb6adb7397ff7a53cb266060436' (Join-Path $root 'authority-template.py')
-            FetchPinned 'verify_selected_host_tools_v1.py' 'ee749bf9ec719153f2a0f2ba2451e84c42c0d9d1' '7abc1d23ecb961bda820bde40bb2451b8258874c' (Join-Path $root 'verify-tools.py')
+            FetchPinned 'verify_selected_host_tools_v2.py' '9daa52e1d1dcced46afdedeb0d4171fb479eb75e' '5c9222879d6c5df487da0418d0af5136dc79fca5' (Join-Path $root 'verify-tools.py')
             FetchPinned 'isolated_rebuild_guest_v2.ps1' '2fef7ffd155ea0e86aa356def56c00a5b326e38a' 'c0ca02bac037d53dd434e61f75f416b8f1c736fc' (Join-Path $root 'guest.ps1')
             FetchPinned 'isolated_rebuild_host_v1.ps1' '263abc57e79039ff309caf85dbb238c84b710783' 'cc2a933d5d87c91113491fd90383871a600ec303' (Join-Path $root 'host.ps1')
             FetchPinned 'replay_python_roles_retained_v1.py' '92e5915637e9b56e885601c4729a3303ec0fde47' '316cda051ccb1595224edb1c88aa7c126fc959b0' (Join-Path $root 'replay-python.py')
