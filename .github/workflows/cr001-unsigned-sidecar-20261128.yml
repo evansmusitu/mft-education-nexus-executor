@@ -22,8 +22,8 @@ jobs:
           $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
           try {
             $base="$api/contents/staging/evidence/cr001-python-hosted"
-            $r=Invoke-RestMethod -Uri "$base/qualify_canonical_sidecar_v2.py?ref=02c96c72ac48fa4d921e04820c3efdfb04a18ccd" -Headers $h
-            if($r.sha -ne 'c25777d79e245f996077e22b3b4d52865798285f'){throw 'Code blob mismatch'}
+            $r=Invoke-RestMethod -Uri "$base/qualify_canonical_sidecar_v3.py?ref=348645f7b0177d58c22cc808875525e8c2a33e39" -Headers $h
+            if($r.sha -ne '5a5733b81c98dfd7162dd1d59c997645a34a4bc3'){throw 'Code blob mismatch'}
             [IO.File]::WriteAllBytes((Join-Path $root 'sidecar.py'),[Convert]::FromBase64String($r.content))
             $parts=@('2fe214a713e977eeffb5ce37180775aeb2716de4','4b2268585f438696fc54303cf3039a0a6af4dff3','c30b9d51aae86c527e7cbd9086971c5b6a2a9784')
             $b=[Text.StringBuilder]::new()
