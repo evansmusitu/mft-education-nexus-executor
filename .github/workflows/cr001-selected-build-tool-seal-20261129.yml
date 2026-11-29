@@ -62,9 +62,12 @@ jobs:
           (r/'receipt.json').write_text(json.dumps(out,indent=2)+'\n',encoding='utf8')
           '@ | Set-Content -LiteralPath (Join-Path $root 'hash-tools.py') -Encoding utf8
           & $py -I (Join-Path $root 'hash-tools.py') $root *> (Join-Path $root 'runner.log')
-          if($LASTEXITCODE -ne 0){throw 'Selected tool inventory failed'}
+          if($LASTEXITCODE -ne 0){
+            @{schema='mft.nexus.cr001.selected_tool_tree_inventory.v1';passed=$false;error='Inventory execution failed; see retained runner.log';global_cleanroom_pass=$false;production_authorized=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $root 'receipt.json') -Encoding utf8
+          }
           Write-Host 'SELECTED_TOOL_TREES_HASHED'
       - name: Retain private tool manifest and receipt
+        if: ${{ always() && !cancelled() }}
         shell: pwsh
         env:
           NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
@@ -75,7 +78,7 @@ jobs:
           $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
           $base="https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2/contents/staging/evidence/cr001-python-hosted/selected-tool-seal/$id"
           foreach($name in @('receipt.json','roots.json','tool-manifests.zip','runner.log')){
-            $f=Join-Path $root $name;$b=[IO.File]::ReadAllBytes($f)
+            $f=Join-Path $root $name;if(-not(Test-Path -LiteralPath $f -PathType Leaf)){continue};$b=[IO.File]::ReadAllBytes($f)
             $count=[Math]::Max(1,[Math]::Ceiling($b.Length/650000))
             for($i=0;$i -lt $count;$i++){
               $start=$i*650000;$length=[Math]::Min(650000,$b.Length-$start)
@@ -89,4 +92,6 @@ jobs:
               if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Readback mismatch'}
             }
           }
+          $r=Get-Content -LiteralPath (Join-Path $root 'receipt.json') -Raw|ConvertFrom-Json
+          if($r.passed -ne $true){exit 2}
           Write-Host 'PRIVATE_SELECTED_TOOL_MANIFEST_RETAINED'
