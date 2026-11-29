@@ -39,17 +39,26 @@ jobs:
           def sha(p):
               with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
           def entry(x):
-              rel,p=x
-              return {'path':rel,'bytes':p.stat().st_size,'sha256':sha(p)}
+              rel,p,alias=x
+              row={'path':rel,'bytes':p.stat().st_size,'sha256':sha(p)}
+              if alias is not None:row['verified_in_root_alias_target']=alias
+              return row
           records=[]
           for name,root in info['roots'].items():
               p=pathlib.Path(root)
               if not p.is_dir():raise ValueError('Missing declared tool root '+name)
               files=[]
               for x in p.rglob('*'):
+                  attributes=x.lstat().st_file_attributes
+                  if x.is_dir() and attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:raise ValueError('Directory reparse point not admitted '+str(x))
                   if x.is_file():
-                      if x.is_symlink() or (x.stat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):raise ValueError('Unexpected reparse point '+str(x))
-                      files.append((x.relative_to(p).as_posix(),x))
+                      alias=None;actual=x
+                      if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or x.is_symlink():
+                          actual=x.resolve(strict=True)
+                          if not actual.is_relative_to(p.resolve()) or not actual.is_file() or actual.is_symlink():raise ValueError('External or unresolved alias '+str(x))
+                          alias=actual.relative_to(p.resolve()).as_posix()
+                          if alias==x.relative_to(p).as_posix():raise ValueError('Unresolved reparse metadata '+str(x))
+                      files.append((x.relative_to(p).as_posix(),actual,alias))
               if not files:raise ValueError('Empty tool root '+name)
               with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:rows=list(ex.map(entry,sorted(files,key=lambda x:x[0])))
               raw=(json.dumps(rows,sort_keys=True,separators=(',',':'))+'\n').encode()
