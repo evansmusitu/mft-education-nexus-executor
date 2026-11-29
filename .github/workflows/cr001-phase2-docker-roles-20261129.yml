@@ -27,7 +27,7 @@ jobs:
           def fetch(path,ref,blob):
               r=get('/contents/'+path+'?ref='+ref);assert r['sha']==blob
               return base64.b64decode(r['content'])
-          pathlib.Path('probe.py').write_bytes(fetch('staging/evidence/cr001-phase2/container_roles_probe_v1.py','f9a2e2352974e7b11d3ae7d0d386d7c69230213b','ebfe8c5e57e6c511535c71286e71bfb4d0640075'))
+          pathlib.Path('probe.py').write_bytes(fetch('staging/evidence/cr001-phase2/container_roles_probe_v2.py','d8a92d7058b9c91a43018560a0e8ff912d392c5e','909ad19bb569d1cd7dd12369a1080560c7b632de'))
           blobs=['2fe214a713e977eeffb5ce37180775aeb2716de4','4b2268585f438696fc54303cf3039a0a6af4dff3','c30b9d51aae86c527e7cbd9086971c5b6a2a9784']
           data=b''.join(fetch('staging/evidence/cr001-python-hosted/canonical-sidecar-source.part'+str(i)+'.b64','5f2b5b2e9e555b6bebf358d35943533cc14e4ea1',b).strip() for i,b in enumerate(blobs,1))
           raw=base64.b64decode(data,validate=True);assert hashlib.sha256(raw).hexdigest()=='0f8149147dc276597c70dcc7b0fc67c7e7122a9f3d58fd8e2d3077b4a457b7bd'
