@@ -1,0 +1,106 @@
+name: CR001 governed successor acceptance v2
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-governed-successor-acceptance-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  accept:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Acquire only declared retained binary and original native runtime
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-governed'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+          try {
+            foreach($a in @(
+              @{id=807959011;name='core.exe';sha='1db8ee660e990da442e940b98f7689ae02a6479652695b505d3fe2258a1edbdf';bytes=37861242},
+              @{id=546192327;name='native.zip';sha='03a5148acf8f7b7d07d116ec76980162280aacbd3a3acf997522d3b028237350';bytes=200225958}
+            )){
+              $p=Join-Path $root $a.name
+              Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $h -OutFile $p -TimeoutSec 600
+              if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.sha -or (Get-Item -LiteralPath $p).Length -ne $a.bytes){throw 'Retained identity mismatch'}
+            }
+            $h.Accept='application/vnd.github+json'
+            $base="$api/contents/staging/evidence/cr001-python-hosted"
+            $r=Invoke-RestMethod -Uri "$base/authority_acceptance_successor_v2.py?ref=4f8bcc368dec9d522ea7fdf4863b3244d9110366" -Headers $h
+            if($r.sha -ne 'fa076ddf9e9a7bb6adb7397ff7a53cb266060436'){throw 'Authority driver identity mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'authority.py'),[Convert]::FromBase64String($r.content))
+            $parts=@('2fe214a713e977eeffb5ce37180775aeb2716de4','4b2268585f438696fc54303cf3039a0a6af4dff3','c30b9d51aae86c527e7cbd9086971c5b6a2a9784')
+            $b=[Text.StringBuilder]::new()
+            for($i=1;$i -le 3;$i++){
+              $r=Invoke-RestMethod -Uri "$base/canonical-sidecar-source.part$i.b64?ref=5f2b5b2e9e555b6bebf358d35943533cc14e4ea1" -Headers $h
+              if($r.sha -ne $parts[$i-1]){throw 'Original source blob mismatch'}
+              $null=$b.Append([Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r.content)).Trim())
+            }
+            $p=Join-Path $root 'source.zip'
+            [IO.File]::WriteAllBytes($p,[Convert]::FromBase64String($b.ToString()))
+            if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne '0f8149147dc276597c70dcc7b0fc67c7e7122a9f3d58fd8e2d3077b4a457b7bd'){throw 'Original source digest mismatch'}
+            Write-Host 'DECLARED_RETAINED_INPUTS_VERIFIED'
+          } catch {Write-Host 'RETAINED_INPUT_HOLD';exit 2}
+      - name: Execute authority-pinned successor procedure with original assertions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-governed'
+          $runtime=Join-Path $root 'runtime'
+          Expand-Archive -LiteralPath (Join-Path $root 'native.zip') -DestinationPath $runtime
+          if(@(Get-ChildItem -LiteralPath $runtime -Recurse -File).Count -ne 404){throw 'Native file count'}
+          Copy-Item -LiteralPath (Join-Path $root 'core.exe') -Destination (Join-Path $runtime 'mft-nexus-core.exe')
+          $rules=@()
+          try{
+            foreach($name in @('mft-nexus-core.exe','ffmpeg.exe','ffprobe.exe','tesseract.exe','espeak.exe')){
+              $p=Join-Path $runtime $name
+              $ruleName="CR001-governed-$env:GITHUB_RUN_ID-$name"
+              New-NetFirewallRule -Name $ruleName -DisplayName $ruleName -Direction Outbound -Program $p -Action Block -RemoteAddress @('1.0.0.0/8','2.0.0.0/7','4.0.0.0/6','8.0.0.0/5','16.0.0.0/4','32.0.0.0/3','64.0.0.0/3','96.0.0.0/4','112.0.0.0/5','120.0.0.0/6','124.0.0.0/7','126.0.0.0/8','128.0.0.0/1','2000::/3','fc00::/7','fe80::/10','ff00::/8') -Profile Any | Out-Null
+              $rules+=$ruleName
+              $rule=Get-NetFirewallRule -Name $ruleName
+              if($rule.Enabled -ne 'True' -or $rule.Action -ne 'Block'){throw 'Firewall rule readback'}
+            }
+            $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+            & $py -I (Join-Path $root 'authority.py') $root *> (Join-Path $root 'runner.log')
+            $rc=$LASTEXITCODE
+            $receipt=Join-Path $root 'out/receipt.json'
+            if(-not(Test-Path -LiteralPath $receipt)){throw 'No successor receipt'}
+            $j=Get-Content -LiteralPath $receipt -Raw|ConvertFrom-Json
+            $j|Add-Member -NotePropertyName process_scoped_firewall_rules -NotePropertyValue $rules.Count
+            $j|Add-Member -NotePropertyName os_network_isolation_verified -NotePropertyValue $false
+            $j|Add-Member -NotePropertyName probe_exit -NotePropertyValue $rc
+            $j|ConvertTo-Json -Depth 20|Set-Content -LiteralPath $receipt -Encoding utf8
+            Write-Host 'GOVERNED_SUCCESSOR_EXECUTED'
+          }finally{foreach($name in $rules){Remove-NetFirewallRule -Name $name -ErrorAction SilentlyContinue}}
+          exit 0
+      - name: Retain private evidence and enforce result
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try {
+            $out=Join-Path $env:RUNNER_TEMP 'cr001-governed/out'
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $base="https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2/contents/staging/evidence/cr001-python-hosted/governed-acceptance/$id"
+            foreach($f in Get-ChildItem -LiteralPath $out -File){
+              if($f.Length -gt 900000){throw 'Log bound'}
+              $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+              $body=@{message="evidence: fresh retained sidecar acceptance $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+              $uri="$base/$($f.Name)"
+              for($i=1;$i -le 5;$i++){try{$null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body;break}catch{if($i -eq 5){throw};Start-Sleep -Seconds (2*$i)}}
+              $r=Invoke-RestMethod -Uri "${uri}?ref=cr001-python-hosted-evidence-20261128" -Headers $h
+              if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Readback mismatch'}
+            }
+            $j=Get-Content -LiteralPath (Join-Path $out 'receipt.json') -Raw|ConvertFrom-Json
+            if($j.passed -ne $true){exit 2}
+            Write-Host 'PRIVATE_GOVERNED_SUCCESSOR_RECEIPT_RETAINED_NO_GLOBAL_ADMISSION'
+          } catch {Write-Host 'SIDECAR_ACCEPTANCE_RETENTION_HOLD';exit 2}
