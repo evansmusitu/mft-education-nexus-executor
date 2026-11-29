@@ -1,0 +1,70 @@
+name: CR001 Phase 2 canonical storage and HTTPS proxy Docker role exercise
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-phase2-docker-roles-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  roles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fetch exact private source and authority probe
+        shell: bash
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/cr001-p2-docker"
+          cd "$RUNNER_TEMP/cr001-p2-docker"
+          python - <<'PY'
+          import os,urllib.request,json,base64,hashlib,pathlib
+          api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          def get(path):
+              with urllib.request.urlopen(urllib.request.Request(api+path,headers={'Authorization':'Bearer '+os.environ['NEXUS_SOURCE_TOKEN'],'Accept':'application/vnd.github+json'}),timeout=60) as r:return json.load(r)
+          assert get('')['private'] is True
+          def fetch(path,ref,blob):
+              r=get('/contents/'+path+'?ref='+ref);assert r['sha']==blob
+              return base64.b64decode(r['content'])
+          pathlib.Path('probe.py').write_bytes(fetch('staging/evidence/cr001-phase2/container_roles_probe_v1.py','f9a2e2352974e7b11d3ae7d0d386d7c69230213b','ebfe8c5e57e6c511535c71286e71bfb4d0640075'))
+          blobs=['2fe214a713e977eeffb5ce37180775aeb2716de4','4b2268585f438696fc54303cf3039a0a6af4dff3','c30b9d51aae86c527e7cbd9086971c5b6a2a9784']
+          data=b''.join(fetch('staging/evidence/cr001-python-hosted/canonical-sidecar-source.part'+str(i)+'.b64','5f2b5b2e9e555b6bebf358d35943533cc14e4ea1',b).strip() for i,b in enumerate(blobs,1))
+          raw=base64.b64decode(data,validate=True);assert hashlib.sha256(raw).hexdigest()=='0f8149147dc276597c70dcc7b0fc67c7e7122a9f3d58fd8e2d3077b4a457b7bd'
+          pathlib.Path('source.zip').write_bytes(raw)
+          PY
+      - name: Actual Docker build, replacement container state, and live HTTPS proxy probe
+        shell: bash
+        run: |
+          set +e
+          python -I "$RUNNER_TEMP/cr001-p2-docker/probe.py" "$RUNNER_TEMP/cr001-p2-docker"
+          rc=$?
+          echo "ROLE_PROBE_EXIT=$rc"
+          exit 0
+      - name: Retain exact primary evidence in private GitHub
+        if: ${{ always() && !cancelled() }}
+        shell: bash
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os,json,urllib.request,base64,pathlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'cr001-p2-docker'/'out'
+          api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          h={'Authorization':'Bearer '+os.environ['NEXUS_SOURCE_TOKEN'],'Accept':'application/vnd.github+json'}
+          run=os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT']
+          def req(path,body=None):
+              with urllib.request.urlopen(urllib.request.Request(api+path,headers={**h,'Content-Type':'application/json'},data=json.dumps(body).encode() if body else None,method='PUT' if body else 'GET'),timeout=60) as r:return json.load(r)
+          assert req('')['private']
+          for p in sorted(root.iterdir()):
+              if not p.is_file():continue
+              raw=p.read_bytes()
+              assert len(raw)<=650000,'evidence bound'
+              body={'message':'evidence: Phase 2 Docker roles '+run,'branch':'cr001-python-hosted-evidence-20261128','content':base64.b64encode(raw).decode()}
+              w=req('/contents/staging/evidence/cr001-phase2/docker-roles/'+run+'/'+p.name,body)
+              b=req('/git/blobs/'+w['content']['sha'])
+              assert base64.b64decode(b['content'])==raw
+          r=json.loads((root/'receipt.json').read_text())
+          assert r['passed'] is True, r.get('error','role qualification failed')
+          PY
