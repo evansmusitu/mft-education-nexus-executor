@@ -26,7 +26,7 @@ jobs:
             if($r.sha -ne $blob){throw 'Git blob mismatch'}
             [IO.File]::WriteAllBytes($dest,[Convert]::FromBase64String($r.content))
           }
-          Fetch 'staging/evidence/cr001-phase2/native_stage_probe_v1.py' '9e5b6aa77107d2df3b1ac51620739d06c7aabf14' 'f630839593efe44fa5e2b9e70a950b7e2dd343c8' (Join-Path $root 'probe.py')
+          Fetch 'staging/evidence/cr001-phase2/native_stage_probe_v2.py' 'f7522aac33b00bfeb625f214141c2eefac25c978' '32da27f86e28a74be0baf0cef4df501649b588a3' (Join-Path $root 'probe.py')
           Fetch 'staging/evidence/cr001-python-hosted/sealed-rebuild/46270578342-1/authority-derived.py' '600528c0a0e0081301d15230c63d5f741966928e' '280e52a0ef17946dfe90331386ca9824b630d216' (Join-Path $root 'authority.py')
           $b=[Text.StringBuilder]::new()
           $parts=@('2fe214a713e977eeffb5ce37180775aeb2716de4','4b2268585f438696fc54303cf3039a0a6af4dff3','c30b9d51aae86c527e7cbd9086971c5b6a2a9784')
@@ -49,6 +49,14 @@ jobs:
           $PSNativeCommandUseErrorActionPreference=$false
           $root=Join-Path $env:RUNNER_TEMP 'cr001-phase2-native'
           $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          Add-Type -AssemblyName System.Drawing
+          $bmp=[System.Drawing.Bitmap]::new(1200,260)
+          $g=[System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::White)
+          $font=[System.Drawing.Font]::new('Arial',64,[System.Drawing.FontStyle]::Bold)
+          $g.DrawString('NEXUS OFFLINE',$font,[System.Drawing.Brushes]::Black,20,50)
+          $bmp.Save((Join-Path $root 'ocr.png'),[System.Drawing.Imaging.ImageFormat]::Png)
+          $font.Dispose();$g.Dispose();$bmp.Dispose()
           & $py -I (Join-Path $root 'probe.py') $root
           if($LASTEXITCODE -ne 0){Write-Host 'NATIVE_STAGE_HOLD'}
           exit 0
@@ -115,7 +123,7 @@ jobs:
           $sig=Get-Content -LiteralPath (Join-Path $out 'signtool-receipt.json') -Raw|ConvertFrom-Json
           if($j.passed -eq $true){
             $p=Join-Path $out 'staged-runtime.zip'
-            $body=@{tag_name="cr001-phase2-stage-$id";target_commitish='9e5b6aa77107d2df3b1ac51620739d06c7aabf14';name="CR001 unsigned staged runtime $id";draft=$true;prerelease=$true;body='Unsigned engineering payload only; not production or installer approval.'}|ConvertTo-Json
+            $body=@{tag_name="cr001-phase2-stage-$id";target_commitish='f7522aac33b00bfeb625f214141c2eefac25c978';name="CR001 unsigned staged runtime $id";draft=$true;prerelease=$true;body='Unsigned engineering payload only; not production or installer approval.'}|ConvertTo-Json
             $rel=Invoke-RestMethod -Uri "$api/releases" -Method Post -Headers $h -ContentType 'application/json' -Body $body
             if($rel.draft -ne $true){throw 'Draft boundary'}
             $a=Invoke-RestMethod -Uri ($rel.upload_url.Split('{')[0]+'?name=staged-runtime.zip') -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile $p -TimeoutSec 600
