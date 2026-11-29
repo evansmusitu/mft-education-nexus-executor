@@ -22,8 +22,8 @@ jobs:
           $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
           $stage='source'
           try {
-            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/audit_native_integration.py?ref=2d7dc3838900a149f041b8e6fc3c3e0635adbbf2" -Headers $h
-            if($r.sha -ne '3c5e77b3716c3b985e735e18d2c87b7593458925'){throw 'Code blob mismatch'}
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/audit_native_integration_v2.py?ref=5ce6134f18b101940bd243f4229cd07b2aefb3ce" -Headers $h
+            if($r.sha -ne '0971f5c460d6864b19abb703aa12d4c2118437f8'){throw 'Code blob mismatch'}
             [IO.File]::WriteAllBytes((Join-Path $root 'audit.py'),[Convert]::FromBase64String($r.content))
             $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/canonical-native-source.zip.b64?ref=111ce85ade4f8f2c941b6c5b1187a33ebef5675b" -Headers $h
             if($r.sha -ne '90e2dab7861f09e52ca2c678bee6f59122d212fb'){throw 'Source blob mismatch'}
