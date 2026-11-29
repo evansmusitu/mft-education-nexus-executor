@@ -1,0 +1,92 @@
+name: CR001 selected Windows build-tool inventory
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-selected-build-tool-seal-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  toolseal:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Hash selected build-tool trees using exact host Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-selected-tools'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $pyroot=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64'
+          $py=Join-Path $pyroot 'python.exe'
+          if((& $py -I -c "import platform;print(platform.python_version())") -ne '3.12.10'){throw 'Host Python identity'}
+          $vswhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath|Out-String).Trim()
+          if(-not $vs){throw 'MSVC installation not found'}
+          $msvc=Get-ChildItem -LiteralPath (Join-Path $vs 'VC/Tools/MSVC') -Directory|Sort-Object {[version]$_.Name} -Descending|Select-Object -First 1
+          $sdk="${env:ProgramFiles(x86)}\Windows Kits\10"
+          $sdkVersion=Get-ChildItem -LiteralPath (Join-Path $sdk 'Include') -Directory|Where-Object {(Test-Path -LiteralPath (Join-Path $sdk ('Lib/'+$_.Name))) -and (Test-Path -LiteralPath (Join-Path $sdk ('bin/'+$_.Name)))}|Sort-Object {[version]$_.Name} -Descending|Select-Object -First 1
+          if($null -eq $msvc -or $null -eq $sdkVersion){throw 'Selected compiler/SDK missing'}
+          $roots=[ordered]@{python=$pyroot;msvc=$msvc.FullName;sdk_include=$sdkVersion.FullName;sdk_lib=(Join-Path $sdk ('Lib/'+$sdkVersion.Name));sdk_bin=(Join-Path $sdk ('bin/'+$sdkVersion.Name));vc_aux=(Join-Path $vs 'VC/Auxiliary/Build');libpq='C:\Program Files\PostgreSQL\14\bin'}
+          foreach($n in @('cmake','ninja','nasm','perl')){
+            $x=Get-Command ($n+'.exe') -ErrorAction SilentlyContinue|Select-Object -First 1
+            if($x){$roots[$n]=Split-Path -Parent $x.Source}
+          }
+          $info=@{schema='mft.nexus.cr001.selected_tool_roots.v1';run_id=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;image_os=$env:ImageOS;image_version=$env:ImageVersion;msvc_version=$msvc.Name;sdk_version=$sdkVersion.Name;roots=$roots;global_cleanroom_pass=$false;production_authorized=$false}
+          $info|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $root 'roots.json') -Encoding utf8
+          @'
+          import concurrent.futures,hashlib,json,os,pathlib,stat,sys,zipfile
+          r=pathlib.Path(sys.argv[1]);info=json.loads((r/'roots.json').read_text(encoding='utf-8-sig'))
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def entry(x):
+              rel,p=x
+              return {'path':rel,'bytes':p.stat().st_size,'sha256':sha(p)}
+          records=[]
+          for name,root in info['roots'].items():
+              p=pathlib.Path(root)
+              if not p.is_dir():raise ValueError('Missing declared tool root '+name)
+              files=[]
+              for x in p.rglob('*'):
+                  if x.is_file():
+                      if x.is_symlink() or (x.stat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):raise ValueError('Unexpected reparse point '+str(x))
+                      files.append((x.relative_to(p).as_posix(),x))
+              if not files:raise ValueError('Empty tool root '+name)
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:rows=list(ex.map(entry,sorted(files,key=lambda x:x[0])))
+              raw=(json.dumps(rows,sort_keys=True,separators=(',',':'))+'\n').encode()
+              dest=r/(name+'.json');dest.write_bytes(raw)
+              records.append({'role':name,'root':str(p),'files':len(rows),'bytes':sum(x['bytes'] for x in rows),'manifest_sha256':sha(dest),'manifest':dest.name})
+          with zipfile.ZipFile(r/'tool-manifests.zip','x',zipfile.ZIP_DEFLATED) as z:
+              for x in records:z.write(r/x['manifest'],x['manifest'])
+              z.write(r/'roots.json','roots.json')
+          out={'schema':'mft.nexus.cr001.selected_tool_tree_inventory.v1','host':info,'records':records,'archive_sha256':sha(r/'tool-manifests.zip'),'archive_bytes':(r/'tool-manifests.zip').stat().st_size,'passed':True,'global_cleanroom_pass':False,'production_authorized':False,'complete_os_runtime_seal':False}
+          (r/'receipt.json').write_text(json.dumps(out,indent=2)+'\n',encoding='utf8')
+          '@ | Set-Content -LiteralPath (Join-Path $root 'hash-tools.py') -Encoding utf8
+          & $py -I (Join-Path $root 'hash-tools.py') $root *> (Join-Path $root 'runner.log')
+          if($LASTEXITCODE -ne 0){throw 'Selected tool inventory failed'}
+          Write-Host 'SELECTED_TOOL_TREES_HASHED'
+      - name: Retain private tool manifest and receipt
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-selected-tools'
+          $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+          $base="https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2/contents/staging/evidence/cr001-python-hosted/selected-tool-seal/$id"
+          foreach($name in @('receipt.json','roots.json','tool-manifests.zip','runner.log')){
+            $f=Join-Path $root $name;$b=[IO.File]::ReadAllBytes($f)
+            $count=[Math]::Max(1,[Math]::Ceiling($b.Length/650000))
+            for($i=0;$i -lt $count;$i++){
+              $start=$i*650000;$length=[Math]::Min(650000,$b.Length-$start)
+              $part=[byte[]]::new($length);[Array]::Copy($b,$start,$part,0,$length)
+              $n=if($count -eq 1){$name}else{$name+('.part{0:D3}' -f ($i+1))}
+              $data=[Convert]::ToBase64String($part)
+              $body=@{message="evidence: selected tool manifest $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+              $uri="$base/$n"
+              $null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body
+              $r=Invoke-RestMethod -Uri "${uri}?ref=cr001-python-hosted-evidence-20261128" -Headers $h
+              if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Readback mismatch'}
+            }
+          }
+          Write-Host 'PRIVATE_SELECTED_TOOL_MANIFEST_RETAINED'
