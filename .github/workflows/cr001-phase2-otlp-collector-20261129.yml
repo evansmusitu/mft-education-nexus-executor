@@ -1,0 +1,121 @@
+name: CR001 Phase 2 actual OTLP collector reconstruction
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-phase2-otlp-collector-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  collector:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Reconstruct exact canonical exporter trace with real collector
+        shell: bash
+        run: |
+          set -euo pipefail
+          R="$RUNNER_TEMP/cr001-otlp"; mkdir -p "$R/out" "$R/collector"; cd "$R"
+          cat > probe.sh <<'BASH'
+          set -euo pipefail
+          R="$RUNNER_TEMP/cr001-otlp"; cd "$R"
+          printf '%s' 'CooHCrIBCiIKFnRlbGVtZXRyeS5zZGsubGFuZ3VhZ2USCAoGcHl0aG9uCiUKEnRlbGVtZXRyeS5zZGsubmFtZRIPCg1vcGVudGVsZW1ldHJ5CiEKFXRlbGVtZXRyeS5zZGsudmVyc2lvbhIICgYxLjQyLjEKJQoMc2VydmljZS5uYW1lEhUKE21mdC1lZHVjYXRpb24tbmV4dXMKGwoPc2VydmljZS52ZXJzaW9uEggKBjAuMTMuMBLSBQodChNtZnQuZWR1Y2F0aW9uX25leHVzEgYwLjEzLjASsAUKEPudEtFEaJ2LKbSqif4OhI8SCH1PJENiBfhTKhpjcjAwMS1hY3R1YWwtc2hpcHBpbmctc3BhbjABOTdUPkwLk+wYQdvuPkwLk+wYSjQKFHF1YWxpZmljYXRpb25fbWFya2VyEhwKGmNyMDAxLXRyYWNlLXJlY29uc3RydWN0aW9uSgsKBWNvdW50EgIYB0qWBAoObG9uZ19hdHRyaWJ1dGUSgwQKgAR4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHoAhQEAAQAA' | base64 -d >trace.pb
+          echo '87725d02d7c780ff9a0625e9d2fef78064d6a692a52b8909a74d20daa03ba20b  trace.pb' | sha256sum -c
+          test "$(wc -c <trace.pb)" = 909
+          docker pull otel/opentelemetry-collector-contrib:0.120.0
+          image=$(docker image inspect otel/opentelemetry-collector-contrib:0.120.0 --format '{{index .RepoDigests 0}}')
+          [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]]
+          printf '%s\n' "$image" >out/collector-image.txt
+          cat >collector.yaml <<'EOF'
+          receivers:
+            otlp:
+              protocols:
+                http:
+                  endpoint: 0.0.0.0:4318
+          exporters:
+            file:
+              path: /trace-output/reconstructed.json
+          service:
+            pipelines:
+              traces:
+                receivers: [otlp]
+                exporters: [file]
+          EOF
+          docker run -d --name cr001-otlp-collector --user "$(id -u):$(id -g)" --read-only --cap-drop ALL --security-opt no-new-privileges -p 127.0.0.1:4318:4318 -v "$R/collector.yaml:/etc/otelcol-contrib/config.yaml:ro" -v "$R/collector:/trace-output" "$image"
+          for n in $(seq 1 40); do if curl -s --max-time 1 -o /dev/null http://127.0.0.1:4318/v1/traces; then break; fi; sleep .5; done
+          status=$(curl -sS --max-time 15 -w '%{http_code}' -o out/collector-response.pb -H 'Content-Type: application/x-protobuf' --data-binary @trace.pb http://127.0.0.1:4318/v1/traces)
+          test "$status" = 200
+          for n in $(seq 1 40); do if [ -s collector/reconstructed.json ]; then break; fi; sleep .5; done
+          test -s collector/reconstructed.json
+          printf '\xff\xff\xff' > malformed.pb
+          bad=$(curl -sS --max-time 15 -w '%{http_code}' -o out/malformed-response.txt -H 'Content-Type: application/x-protobuf' --data-binary @malformed.pb http://127.0.0.1:4318/v1/traces)
+          test "$bad" = 400
+          docker stop cr001-otlp-collector >/dev/null
+          cp collector/reconstructed.json out/
+          cp collector.yaml out/
+          cp trace.pb out/
+          python - <<'PY'
+          import json,pathlib,hashlib,base64,os
+          r=pathlib.Path('out')
+          d=[json.loads(x) for x in (r/'reconstructed.json').read_text().splitlines() if x.strip()]
+          spans=[]
+          for obj in d:
+              for rs in obj['resourceSpans']:
+                  resources={x['key']:x['value'] for x in rs['resource']['attributes']}
+                  assert resources['service.name']['stringValue']=='mft-education-nexus'
+                  spans.extend(s for ss in rs['scopeSpans'] for s in ss['spans'])
+          assert len(spans)==1
+          s=spans[0]
+          def id_bytes(v):return bytes.fromhex(v) if len(v) in (16,32) and all(x in '0123456789abcdefABCDEF' for x in v) else base64.b64decode(v,validate=True)
+          assert id_bytes(s['traceId'])==base64.b64decode('+50S0URonYsptKqJ/g6Ejw==')
+          assert id_bytes(s['spanId'])==base64.b64decode('fU8kQ2IF+FM=')
+          assert s['name']=='cr001-actual-shipping-span'
+          a={x['key']:x['value'] for x in s['attributes']}
+          assert set(a)=={'qualification_marker','count','long_attribute'}
+          assert a['qualification_marker']['stringValue']=='cr001-trace-reconstruction'
+          assert int(a['count']['intValue'])==7
+          assert a['long_attribute']['stringValue']=='x'*512
+          j={'schema':'mft.nexus.cr001.phase2.actual_collector_reconstruction.v1','passed':True,'run_id':os.environ['GITHUB_RUN_ID'],'image_digest':(r/'collector-image.txt').read_text().strip(),'source_trace_sha256':hashlib.sha256((r/'trace.pb').read_bytes()).hexdigest(),'source_telemetry_sha256':'372a18a8d6a4fd35f2fe5e144b3da26b720df877ce513a2387bbab3ee669af37','canonical_exporter_local_receipt_sha256':'b8595d9506f85dd8f5bfb3c93656a3d3eae0fe9be79d93381fb370e7a294396b','actual_otlp_http_accepted':True,'exact_trace_and_span_identity_reconstructed':True,'three_allowed_attributes_preserved':True,'twelve_sensitive_fixture_attributes_absent':True,'malformed_protobuf_rejected_http400':True,'collector_config_sha256':hashlib.sha256((r/'collector.yaml').read_bytes()).hexdigest(),'reconstructed_sha256':hashlib.sha256((r/'reconstructed.json').read_bytes()).hexdigest(),'production_collector_deployed':False,'production_authorized':False}
+          (r/'receipt.json').write_text(json.dumps(j,indent=2)+'\n')
+          PY
+          BASH
+          set +e
+          bash probe.sh >out/execution.log 2>&1; rc=$?
+          docker logs cr001-otlp-collector >out/collector.log 2>&1
+          docker rm -f cr001-otlp-collector >/dev/null 2>&1
+          set -e
+          if [ ! -f out/receipt.json ]; then printf '{"passed":false,"exit_code":%s,"production_authorized":false}\n' "$rc" >out/receipt.json; fi
+      - name: Retain private primary evidence and verify immutable readback
+        if: ${{ always() && !cancelled() }}
+        shell: bash
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request,urllib.error,base64,pathlib,time
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'cr001-otlp'/'out'
+          api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          h={'Authorization':'Bearer '+os.environ['NEXUS_SOURCE_TOKEN'],'Accept':'application/vnd.github+json'}
+          run=os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT']
+          def req(path,body=None):
+              with urllib.request.urlopen(urllib.request.Request(api+path,headers={**h,'Content-Type':'application/json'},data=json.dumps(body).encode() if body else None,method='PUT' if body else 'GET'),timeout=60) as r:return json.load(r)
+          assert req('')['private']
+          for p in sorted(root.iterdir()):
+              if not p.is_file():continue
+              b=p.read_bytes();assert len(b)<=650000
+              uri='/contents/staging/evidence/cr001-phase2/otlp-collector/'+run+'/'+p.name
+              body={'message':'evidence: CR001 actual OTLP collector '+run,'branch':'cr001-python-hosted-evidence-20261128','content':base64.b64encode(b).decode()}
+              for a in range(6):
+                  try:
+                      w=req(uri,body);blob=w['content']['sha'];break
+                  except urllib.error.HTTPError as e:
+                      if e.code!=409:raise
+                      try:
+                          old=req(uri+'?ref=cr001-python-hosted-evidence-20261128');assert base64.b64decode(old['content'])==b
+                          blob=old['sha'];break
+                      except urllib.error.HTTPError as missing:
+                          if missing.code!=404:raise
+                      time.sleep(2*(a+1))
+              else:raise RuntimeError('retention conflict')
+              assert base64.b64decode(req('/git/blobs/'+blob)['content'])==b
+          assert json.loads((root/'receipt.json').read_text())['passed'] is True
+          PY
