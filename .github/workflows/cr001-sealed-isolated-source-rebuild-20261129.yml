@@ -1,0 +1,154 @@
+name: CR001 sealed isolated source rebuild and separate acceptance
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-sealed-isolated-source-rebuild-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Retrieve declared private payloads only
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-isolated-rebuild'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          $stage='source'
+          try {
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/audit_native_integration_v5.py?ref=2ff08d0b5d35b486f44375ffc4a268f2ac792d22" -Headers $h
+            if($r.sha -ne '285d91f86b3fee74e9612bf5b4bf6898086ff474'){throw 'Code blob mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'audit.py'),[Convert]::FromBase64String($r.content))
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/canonical-native-source.zip.b64?ref=111ce85ade4f8f2c941b6c5b1187a33ebef5675b" -Headers $h
+            if($r.sha -ne '90e2dab7861f09e52ca2c678bee6f59122d212fb'){throw 'Source blob mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'source.zip'),[Convert]::FromBase64String([Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r.content))))
+            $r=Invoke-RestMethod -Uri "$api/contents/src-tauri/resources/update/trusted-update-public-key.b64?ref=c6be1ed2f9c1f8a7e990b78517776edbe38b1aaa" -Headers $h
+            if($r.sha -ne '8378b17174df9f25f23b498d0ee1df12ee65de82'){throw 'Public key blob mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'public-key.b64'),[Convert]::FromBase64String($r.content))
+            $stage='authority-inventory'
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/declared_cleanroom_inputs_v1.json?ref=74f592ca711027d9199ea218a5846a7207fa5a1c" -Headers $h
+            if($r.sha -ne 'c0986520056ec6adc7e76433eaab5cb32df9d798'){throw 'Authority manifest identity'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'declared-inputs.json'),[Convert]::FromBase64String($r.content))
+            $inventory=Get-Content -LiteralPath (Join-Path $root 'declared-inputs.json') -Raw|ConvertFrom-Json
+            if($inventory.assets.Count -ne 11){throw 'Inventory count'}
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/verify_integrated_payload_inputs.py?ref=a28c8a7a4986d181cc108763d796bd303a780b58" -Headers $h
+            if($r.sha -ne '35f29ebcf43e584afe3efa726623dfa9cd764439'){throw 'Staging verifier identity'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'verify-stage.py'),[Convert]::FromBase64String($r.content))
+            $stage='retained-extra-crate'
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/native-linked/46238583849-1/tokio-macros-2.5.0.crate?ref=9f1f88049eea9eb38081c5ffcaa85cc7c2c388dc" -Headers $h
+            if($r.sha -ne '7bb3f85f90bde677700994c58a57d4426076eafe'){throw 'Retained crate blob mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'tokio-macros-2.5.0.crate'),[Convert]::FromBase64String($r.content))
+            if((Get-FileHash -LiteralPath (Join-Path $root 'tokio-macros-2.5.0.crate') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $inventory.cargo.extra_crate.sha256){throw 'Retained crate mismatch'}
+            $dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+            foreach($a in $inventory.assets){
+              $stage=$a.name
+              if($a.name -notmatch '^[A-Za-z0-9._-]+$'){throw 'Invalid asset filename'}
+              $p=Join-Path $root $a.name
+              Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $dh -OutFile $p -TimeoutSec 900
+              if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.sha256 -or (Get-Item -LiteralPath $p).Length -ne $a.bytes){throw 'Asset identity mismatch'}
+            }
+            $stage='declared-tauri-cli'
+            $p=Join-Path $root 'tauri-cli.zip'
+            Invoke-WebRequest -Uri 'https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.11.2/cargo-tauri-x86_64-pc-windows-msvc.zip' -OutFile $p -TimeoutSec 180
+            if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $inventory.tauri_cli.sha256 -or (Get-Item -LiteralPath $p).Length -ne $inventory.tauri_cli.bytes){throw 'Tauri CLI identity'}
+            $stage='authority-and-source-replay-inputs'
+            $base="$api/contents/staging/evidence/cr001-python-hosted"
+            function FetchPinned($name,$ref,$blob,$dest){
+              $q=Invoke-RestMethod -Uri ($base+'/'+$name+'?ref='+$ref) -Headers $h
+              if($q.sha -ne $blob){throw ('Blob mismatch '+$name)}
+              [IO.File]::WriteAllBytes($dest,[Convert]::FromBase64String($q.content))
+            }
+            Move-Item -LiteralPath (Join-Path $root 'source.zip') -Destination (Join-Path $root 'native-source.zip')
+            Move-Item -LiteralPath (Join-Path $root 'audit.py') -Destination (Join-Path $root 'native-builder.py')
+            FetchPinned 'qualify_canonical_sidecar_v5.py' '752e276fefa590d0ae666862abd5f7775c1403db' 'cd409f8510d49b8769f6edb27c89d96fd6e36972' (Join-Path $root 'sidecar-builder.py')
+            FetchPinned 'authority_acceptance_successor_v2.py' '4f8bcc368dec9d522ea7fdf4863b3244d9110366' 'fa076ddf9e9a7bb6adb7397ff7a53cb266060436' (Join-Path $root 'authority-template.py')
+            FetchPinned 'verify_selected_host_tools_v1.py' 'ee749bf9ec719153f2a0f2ba2451e84c42c0d9d1' '7abc1d23ecb961bda820bde40bb2451b8258874c' (Join-Path $root 'verify-tools.py')
+            FetchPinned 'isolated_rebuild_guest_v2.ps1' '2fef7ffd155ea0e86aa356def56c00a5b326e38a' 'c0ca02bac037d53dd434e61f75f416b8f1c736fc' (Join-Path $root 'guest.ps1')
+            FetchPinned 'isolated_rebuild_host_v1.ps1' '263abc57e79039ff309caf85dbb238c84b710783' 'cc2a933d5d87c91113491fd90383871a600ec303' (Join-Path $root 'host.ps1')
+            FetchPinned 'replay_python_roles_retained_v1.py' '92e5915637e9b56e885601c4729a3303ec0fde47' '316cda051ccb1595224edb1c88aa7c126fc959b0' (Join-Path $root 'replay-python.py')
+            FetchPinned 'browser_exercise_exact_v1.py' '2ed672d75469d909868bef8be56c053a941472a9' '4a17c6df75d3c8736315928f73057afa1cdb0ff1' (Join-Path $root 'browser-exercise.py')
+            FetchPinned 'MFT_CR001_PYTHON_QUALIFICATION_KIT.zip.b64' '32a8e1325b3f519c96b69314eb24703ffcae52a3' 'c85aef0577e1f927651c418ac6751d2a5197b1dd' (Join-Path $root 'role-kit.b64')
+            [IO.File]::WriteAllBytes((Join-Path $root 'role-kit.zip'),[Convert]::FromBase64String([IO.File]::ReadAllText((Join-Path $root 'role-kit.b64')).Trim()))
+            if((Get-FileHash -LiteralPath (Join-Path $root 'role-kit.zip') -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'ec524f9dac5814381823dcb5c4acc2fdccec64d90799943e9db2b5aa9a28acc2'){throw 'Role kit identity'}
+            $parts=@('2fe214a713e977eeffb5ce37180775aeb2716de4','4b2268585f438696fc54303cf3039a0a6af4dff3','c30b9d51aae86c527e7cbd9086971c5b6a2a9784')
+            $b=[Text.StringBuilder]::new()
+            for($i=1;$i -le 3;$i++){
+              $q=Invoke-RestMethod -Uri "$base/canonical-sidecar-source.part$i.b64?ref=5f2b5b2e9e555b6bebf358d35943533cc14e4ea1" -Headers $h
+              if($q.sha -ne $parts[$i-1]){throw 'Sidecar source part mismatch'}
+              $null=$b.Append([Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($q.content)).Trim())
+            }
+            [IO.File]::WriteAllBytes((Join-Path $root 'sidecar-source.zip'),[Convert]::FromBase64String($b.ToString()))
+            if((Get-FileHash -LiteralPath (Join-Path $root 'sidecar-source.zip') -Algorithm SHA256).Hash.ToLowerInvariant() -ne '0f8149147dc276597c70dcc7b0fc67c7e7122a9f3d58fd8e2d3077b4a457b7bd'){throw 'Sidecar source identity'}
+            FetchPinned 'selected-tool-seal/46256196800-1/receipt.json' '32a8e1325b3f519c96b69314eb24703ffcae52a3' 'adb13d9c4000c335421944c1fb6c64f5ced36625' (Join-Path $root 'tool-receipt.json')
+            FetchPinned 'selected-tool-seal/46256196800-1/tool-manifests.zip.part001' '32a8e1325b3f519c96b69314eb24703ffcae52a3' 'f3b3af937d255a9d244cec935e392ebe97aa7e88' (Join-Path $root 'tool.part1')
+            FetchPinned 'selected-tool-seal/46256196800-1/tool-manifests.zip.part002' '32a8e1325b3f519c96b69314eb24703ffcae52a3' '644e8c4ca92cb2effbaaf6751e4ff4cd32a409f9' (Join-Path $root 'tool.part2')
+            $stream=[IO.File]::Open((Join-Path $root 'tool-manifests.zip'),[IO.FileMode]::CreateNew)
+            try{foreach($n in @('tool.part1','tool.part2')){$b=[IO.File]::ReadAllBytes((Join-Path $root $n));$stream.Write($b,0,$b.Length)}}finally{$stream.Dispose()}
+            if((Get-FileHash -LiteralPath (Join-Path $root 'tool-manifests.zip') -Algorithm SHA256).Hash.ToLowerInvariant() -ne '0ec6bba30e2b597a3c4d8c4bdc756f3ebf5325b815cceb81e5340472a81f0c02'){throw 'Tool manifest archive'}
+            Write-Host 'ALL_DECLARED_NATIVE_INPUTS_VERIFIED'
+          } catch {Write-Host ('NATIVE_ACQUISITION_HOLD_'+$stage);exit 2}
+      - name: Execute authority-controlled separated cleanroom rebuild
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-isolated-rebuild'
+          & (Join-Path $root 'host.ps1') -Root $root
+          exit $LASTEXITCODE
+      - name: Retain evidence privately
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-isolated-rebuild'
+          $out=Join-Path $root 'out'
+          if(-not(Test-Path -LiteralPath $out)){throw 'No replay evidence'}
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+          $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $base="$api/contents/staging/evidence/cr001-python-hosted/sealed-rebuild/$id"
+          function Retain($name,[byte[]]$bytes){
+            $data=[Convert]::ToBase64String($bytes)
+            $body=@{message="evidence: isolated source rebuild $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+            $uri="$base/$name"
+            for($i=1;$i -le 5;$i++){try{$null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body;break}catch{if($i -eq 5){throw};Start-Sleep -Seconds (2*$i)}}
+            $r=Invoke-RestMethod -Uri ($uri+'?ref=cr001-python-hosted-evidence-20261128') -Headers $h
+            if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Evidence readback'}
+          }
+          foreach($f in Get-ChildItem -LiteralPath $out -File -Recurse|Where-Object {$_.Extension -ne '.exe'}){
+            if($f.Length -gt 20000000){throw 'Evidence log bound'}
+            $n=$f.FullName.Substring($out.Length).TrimStart('\').Replace('\','/')
+            $b=[IO.File]::ReadAllBytes($f.FullName)
+            $count=[Math]::Max(1,[Math]::Ceiling($b.Length/650000))
+            for($i=0;$i -lt $count;$i++){
+              $len=[Math]::Min(650000,$b.Length-$i*650000);$part=[byte[]]::new($len);[Array]::Copy($b,$i*650000,$part,0,$len)
+              $name=if($count -eq 1){$n}else{$n+('.part{0:D3}' -f ($i+1))}
+              Retain $name $part
+            }
+          }
+          $j=Get-Content -LiteralPath (Join-Path $out 'receipt.json') -Raw|ConvertFrom-Json
+          if($j.passed -ne $true){exit 2}
+          if((Invoke-RestMethod -Uri $api -Headers $h).private -ne $true){throw 'Private boundary'}
+          $body=@{tag_name="cr001-isolated-rebuild-$id";target_commitish='2fef7ffd155ea0e86aa356def56c00a5b326e38a';name="CR001 isolated engineering rebuild $id";body='Unsigned engineering binaries only; no production or Phase 2 admission.';draft=$true;prerelease=$true}|ConvertTo-Json -Compress
+          $rel=Invoke-RestMethod -Uri "$api/releases" -Method Post -Headers $h -ContentType 'application/json' -Body $body
+          if($rel.draft -ne $true){throw 'Draft boundary'}
+          $assets=@()
+          foreach($name in @('rebuilt-core.exe','rebuilt-kernel.exe')){
+            $file=Join-Path $out ('build/'+$name);$hash=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            $upload=$rel.upload_url.Split('{')[0]+"?name=$name"
+            $a=Invoke-RestMethod -Uri $upload -Method Post -Headers $h -ContentType 'application/octet-stream' -InFile $file -TimeoutSec 600
+            if($a.digest -ne "sha256:$hash" -or $a.size -ne (Get-Item -LiteralPath $file).Length){throw 'Rebuilt binary metadata'}
+            $back=Join-Path $root ('readback-'+$name);$dh=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+            Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $dh -OutFile $back -TimeoutSec 600
+            if((Get-FileHash -LiteralPath $back -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash){throw 'Rebuilt binary readback'}
+            $assets+=@{name=$name;id=$a.id;bytes=$a.size;sha256=$hash;readback_matched=$true}
+          }
+          $ret=@{release_id=$rel.id;private=$true;draft=$true;signed=$false;approved=$false;assets=$assets}|ConvertTo-Json -Depth 8
+          Retain 'retention.json' ([Text.Encoding]::UTF8.GetBytes($ret))
+          Write-Host 'PRIVATE_REBUILT_ARTIFACTS_RETAINED_NO_AUTOMATIC_ADMISSION'
