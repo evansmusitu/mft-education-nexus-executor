@@ -22,7 +22,7 @@ jobs:
           $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
           try {
             foreach($a in @(
-              @{id=807496836;name='core.exe';sha='bcdc6bb14bda8b7e642da65a54cb70bf7033116aa0d236c31fe3a3777c869c21';bytes=37858077},
+              @{id=807959011;name='core.exe';sha='1db8ee660e990da442e940b98f7689ae02a6479652695b505d3fe2258a1edbdf';bytes=37861242},
               @{id=546192327;name='native.zip';sha='03a5148acf8f7b7d07d116ec76980162280aacbd3a3acf997522d3b028237350';bytes=200225958}
             )){
               $p=Join-Path $root $a.name
@@ -39,7 +39,7 @@ jobs:
           $root=Join-Path $env:RUNNER_TEMP 'cr001-accept'
           $out=Join-Path $root 'out'
           New-Item -ItemType Directory -Path $out | Out-Null
-          $receipt=[ordered]@{schema='mft.nexus.cr001.retained_sidecar_acceptance_diagnostic.v1';run_id=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;source_asset=807496836;native_asset=546192327;sidecar_sha256='bcdc6bb14bda8b7e642da65a54cb70bf7033116aa0d236c31fe3a3777c869c21';native_sha256='03a5148acf8f7b7d07d116ec76980162280aacbd3a3acf997522d3b028237350';passed=$false;production_authorized=$false;global_cleanroom_pass=$false;os_network_isolation_verified=$false}
+          $receipt=[ordered]@{schema='mft.nexus.cr001.retained_sidecar_acceptance_diagnostic.v1';run_id=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;source_asset=807959011;native_asset=546192327;sidecar_sha256='1db8ee660e990da442e940b98f7689ae02a6479652695b505d3fe2258a1edbdf';native_sha256='03a5148acf8f7b7d07d116ec76980162280aacbd3a3acf997522d3b028237350';passed=$false;production_authorized=$false;global_cleanroom_pass=$false;os_network_isolation_verified=$false}
           $rules=@()
           try {
             $runtime=Join-Path $root 'runtime'
