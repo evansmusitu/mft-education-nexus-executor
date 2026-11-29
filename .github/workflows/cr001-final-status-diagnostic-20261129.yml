@@ -1,0 +1,77 @@
+name: CR001 actual final-stage endpoint failure trace
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-final-status-diagnostic-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  accept:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Acquire only declared retained binary and original native runtime
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-status'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/octet-stream'}
+          try {
+            foreach($a in @(
+              @{id=807496836;name='core.exe';sha='bcdc6bb14bda8b7e642da65a54cb70bf7033116aa0d236c31fe3a3777c869c21';bytes=37858077},
+              @{id=546192327;name='native.zip';sha='03a5148acf8f7b7d07d116ec76980162280aacbd3a3acf997522d3b028237350';bytes=200225958}
+            )){
+              $p=Join-Path $root $a.name
+              Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $h -OutFile $p -TimeoutSec 600
+              if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.sha -or (Get-Item -LiteralPath $p).Length -ne $a.bytes){throw 'Retained identity mismatch'}
+            }
+            $h.Accept='application/vnd.github+json'
+            $r=Invoke-RestMethod -Uri "$api/contents/staging/evidence/cr001-python-hosted/diagnose_retained_final_status.py?ref=68849fa713791bb4edeec19794226990f9e244d9" -Headers $h
+            if($r.sha -ne 'b99f76b4518eaefe8bfa0394397fc90327c67ab9'){throw 'Diagnostic code mismatch'}
+            [IO.File]::WriteAllBytes((Join-Path $root 'diagnostic.py'),[Convert]::FromBase64String($r.content))
+            Write-Host 'DECLARED_RETAINED_INPUTS_VERIFIED'
+          } catch {Write-Host 'RETAINED_INPUT_HOLD';exit 2}
+      - name: Capture actual application server failure with no source edits
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-status'
+          $runtime=Join-Path $root 'runtime'
+          Expand-Archive -LiteralPath (Join-Path $root 'native.zip') -DestinationPath $runtime
+          if(@(Get-ChildItem -LiteralPath $runtime -Recurse -File).Count -ne 404){throw 'Native file count'}
+          $exe=Join-Path $runtime 'mft-nexus-core.exe'
+          Copy-Item -LiteralPath (Join-Path $root 'core.exe') -Destination $exe
+          $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          & $py -I (Join-Path $root 'diagnostic.py') $root *> (Join-Path $root 'runner.log')
+          Write-Host 'FINAL_STATUS_DIAGNOSTIC_EXECUTED'
+          exit 0
+      - name: Retain private evidence and enforce result
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          try {
+            $out=Join-Path $env:RUNNER_TEMP 'cr001-status/out'
+            $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+            $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $base="https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2/contents/staging/evidence/cr001-python-hosted/final-status-diagnostic/$id"
+            foreach($f in Get-ChildItem -LiteralPath $out -File){
+              if($f.Length -gt 900000){throw 'Log bound'}
+              $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+              $body=@{message="evidence: fresh retained sidecar acceptance $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+              $uri="$base/$($f.Name)"
+              for($i=1;$i -le 5;$i++){try{$null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body;break}catch{if($i -eq 5){throw};Start-Sleep -Seconds (2*$i)}}
+              $r=Invoke-RestMethod -Uri "${uri}?ref=cr001-python-hosted-evidence-20261128" -Headers $h
+              if([Convert]::ToBase64String([Convert]::FromBase64String($r.content)) -ne $data){throw 'Readback mismatch'}
+            }
+            $j=Get-Content -LiteralPath (Join-Path $out 'receipt.json') -Raw|ConvertFrom-Json
+            if($j.passed -ne $true){exit 2}
+            Write-Host 'PRIVATE_ACCEPTANCE_RECEIPT_RETAINED_NO_GLOBAL_ADMISSION'
+          } catch {Write-Host 'SIDECAR_ACCEPTANCE_RETENTION_HOLD';exit 2}
