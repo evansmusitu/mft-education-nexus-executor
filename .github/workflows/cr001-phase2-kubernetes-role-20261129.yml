@@ -25,7 +25,8 @@ jobs:
           chmod +x k3s
           sudo install -m755 k3s /usr/local/bin/cr001-k3s
           docker pull busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
-          docker pull registry:2
+          docker pull registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          docker tag registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 registry:2
           docker image inspect registry:2 --format '{{json .RepoDigests}}' > out/registry-image.json
           REG=$(docker image inspect registry:2 --format '{{index .RepoDigests 0}}')
           docker run -d --name cr001-registry -p 127.0.0.1:5000:5000 "$REG"
@@ -42,7 +43,8 @@ jobs:
           printf 'mirrors:\n  "127.0.0.1:5000":\n    endpoint:\n      - "http://127.0.0.1:5000"\n' | sudo tee /etc/rancher/k3s/registries.yaml >/dev/null
           sudo nohup /usr/local/bin/cr001-k3s server --disable traefik --disable servicelb --disable metrics-server --write-kubeconfig-mode 644 > "$R/k3s.log" 2>&1 </dev/null &
           K=(/usr/local/bin/cr001-k3s kubectl)
-          for i in $(seq 1 90); do if "${K[@]}" get nodes >/dev/null 2>&1; then break; fi; sleep 2; done
+          for i in $(seq 1 120); do if "${K[@]}" get nodes -o name 2>/dev/null | grep -q "^node/"; then break; fi; sleep 2; done
+          "${K[@]}" get nodes -o name | grep -q "^node/"
           "${K[@]}" wait --for=condition=Ready nodes --all --timeout=180s
           "${K[@]}" get nodes -o json >out/nodes.json
           "${K[@]}" create namespace "$NS"
@@ -149,6 +151,7 @@ jobs:
           set +e
           bash probe.sh >out/execution.log 2>&1; rc=$?
           set -e
+          if [ -f k3s.log ]; then tail -c 250000 k3s.log >out/k3s-tail.log; fi
           if [ ! -f out/receipt.json ]; then printf '{"passed":false,"exit_code":%s,"production_authorized":false}\n' "$rc" >out/receipt.json; fi
           echo "KUBERNETES_ROLE_EXIT=$rc"
       - name: Retain bounded private evidence and read back
