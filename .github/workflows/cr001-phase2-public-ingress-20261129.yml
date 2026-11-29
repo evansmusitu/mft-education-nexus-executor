@@ -1,0 +1,63 @@
+name: CR001 Phase 2 existing public ingress read-only qualification
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-phase2-public-ingress-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  ingress:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify DNS and TLS on previously declared public routes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cr001-ingress/out"; cd "$RUNNER_TEMP/cr001-ingress"
+          python - <<'PY'
+          import datetime,hashlib,http.client,json,pathlib,socket,ssl,os
+          host='payments.mftintelligence.com';out=pathlib.Path('out')
+          r={'schema':'mft.nexus.cr001.phase2.existing_public_ingress.v1','run_id':os.environ['GITHUB_RUN_ID'],'host':host,'passed':False,'production_authorized':False,'payment_initiated':False,'secret_values_used':False,'scope':'historically declared payments ingress only; not full Nexus deployment'}
+          try:
+              addresses=sorted({x[4][0] for x in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)})
+              assert addresses,'DNS resolution'
+              r['dns_addresses']=addresses
+              paths=['/','/chemistry/','/chemistry/experience.json'];rows=[]
+              for p in paths:
+                  c=http.client.HTTPSConnection(host,443,context=ssl.create_default_context(),timeout=25)
+                  try:
+                      c.connect();tls=c.sock.version();cert=c.sock.getpeercert(binary_form=True);info=c.sock.getpeercert()
+                      assert tls in {'TLSv1.2','TLSv1.3'} and cert and info
+                      c.request('GET',p,headers={'User-Agent':'CR001-Nexus-ingress-qualification','Accept':'application/json,text/html'})
+                      a=c.getresponse();b=a.read(1048577);assert len(b)<=1048576
+                      row={'path':p,'status':a.status,'tls':tls,'cert_sha256':hashlib.sha256(cert).hexdigest(),'cert_expiry':info.get('notAfter'),'hsts':a.getheader('Strict-Transport-Security'),'content_type':a.getheader('Content-Type'),'body_bytes':len(b),'body_sha256':hashlib.sha256(b).hexdigest(),'cloudflare':bool(a.getheader('CF-Ray'))}
+                      if p.endswith('.json') and a.status==200:
+                          q=json.loads(b);row['json_document']=isinstance(q,dict)
+                      rows.append(row);r['routes']=rows
+                      assert a.status==200 and row['hsts'] and b,'route '+p
+                      if p.endswith('.json'):assert row['json_document']
+                  finally:c.close()
+              r.update(passed=True,verified_tls_chain=True,all_three_routes_passed=True,observed_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+          except Exception as e:r['error']=type(e).__name__+': '+str(e)
+          finally:(out/'receipt.json').write_text(json.dumps(r,indent=2)+'\n')
+          PY
+      - name: Retain private authority evidence
+        shell: bash
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          python - <<'PY'
+          import base64,json,os,pathlib,urllib.request
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])/'cr001-ingress/out/receipt.json'
+          b=p.read_bytes();j=json.loads(b)
+          api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          h={'Authorization':'Bearer '+os.environ['NEXUS_SOURCE_TOKEN'],'Accept':'application/vnd.github+json'}
+          def req(path,body=None):
+              with urllib.request.urlopen(urllib.request.Request(api+path,headers={**h,'Content-Type':'application/json'},data=json.dumps(body).encode() if body else None,method='PUT' if body else 'GET'),timeout=60) as r:return json.load(r)
+          assert req('')['private']
+          n=os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT']
+          w=req('/contents/staging/evidence/cr001-phase2/public-ingress/'+n+'/receipt.json',{'message':'evidence: current public ingress read-only '+n,'branch':'cr001-python-hosted-evidence-20261128','content':base64.b64encode(b).decode()})
+          assert base64.b64decode(req('/git/blobs/'+w['content']['sha'])['content'])==b
+          assert j['passed'] is True,j.get('error')
+          PY
