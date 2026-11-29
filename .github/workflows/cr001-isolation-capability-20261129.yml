@@ -1,0 +1,94 @@
+name: CR001 isolated Windows execution feasibility
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-isolation-capability-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  isolate:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Test local Windows container without downloads or host network changes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-isolate'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $r=[ordered]@{schema='mft.nexus.cr001.isolated_windows_feasibility.v1';run_id=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;passed=$false;global_cleanroom_pass=$false;production_authorized=$false;phase2_admitted=$false;host_network_modified=$false;image_downloaded=$false}
+          $cid=$null
+          try{
+            if(-not(Get-Command docker -ErrorAction SilentlyContinue)){throw 'Docker unavailable'}
+            $ostype=(& docker info --format '{{.OSType}}' 2>$null|Out-String).Trim()
+            if($LASTEXITCODE -ne 0 -or $ostype -ne 'windows'){throw 'Windows container engine unavailable'}
+            $lines=@(& docker image ls --format '{{.Repository}}:{{.Tag}} {{.ID}}' 2>$null)
+            $r.local_images=$lines
+            $candidate=$lines|Where-Object {$_ -match '(?i)servercore.*ltsc2022'}|Select-Object -First 1
+            if(-not $candidate){throw 'No pre-existing Server Core LTSC2022 image'}
+            $tag=$candidate.Split(' ')[0]
+            $image=(& docker image inspect $tag --format '{{.Id}}'|Out-String).Trim()
+            if($LASTEXITCODE -ne 0 -or $image -notmatch '^sha256:[0-9a-f]{64}$'){throw 'Unpinned image'}
+            $r.image_id=$image
+            $r.image_repo_digests=@((& docker image inspect $tag --format '{{json .RepoDigests}}'|Out-String).Trim()|ConvertFrom-Json)
+            $probe=@'
+          $ErrorActionPreference='Stop'
+          $result=[ordered]@{}
+          $routes=@(Get-NetRoute -ErrorAction Stop|Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0','::/0')})
+          $result.default_routes=$routes.Count
+          $adapters=@(Get-NetAdapter -ErrorAction SilentlyContinue|Where-Object {$_.Status -eq 'Up'})
+          $result.active_adapters=$adapters.Count
+          $l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+          try{
+            $l.Start()
+            $c=[Net.Sockets.TcpClient]::new()
+            try{$c.Connect([Net.IPAddress]::Loopback,($l.LocalEndpoint).Port);$a=$l.AcceptTcpClient();$result.loopback_passed=$c.Connected -and $a.Connected;$a.Dispose()}finally{$c.Dispose()}
+          }finally{$l.Stop()}
+          $c=[Net.Sockets.TcpClient]::new()
+          try{$x=$c.ConnectAsync('203.0.113.1',443);$null=$x.Wait(1500);$result.external_tcp_denied=(-not $c.Connected)}catch{$result.external_tcp_denied=$true}finally{$c.Dispose()}
+          $result.transport_environment_present=[bool](Get-ChildItem Env:|Where-Object {$_.Name -match 'NEXUS_SOURCE_TOKEN|GITHUB_TOKEN|ACTIONS_RUNTIME_TOKEN'})
+          $result|ConvertTo-Json -Compress
+          if($result.default_routes -ne 0 -or $result.active_adapters -ne 0 -or -not $result.loopback_passed -or -not $result.external_tcp_denied -or $result.transport_environment_present){exit 2}
+          '@
+            $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+            $cid=(& docker create --pull never --network none --isolation process $image powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded 2> (Join-Path $root 'create-error.txt')|Out-String).Trim()
+            if($LASTEXITCODE -ne 0 -or $cid -notmatch '^[a-f0-9]{64}$'){throw 'Network-none container creation rejected'}
+            $inspect=(& docker inspect $cid|Out-String)|ConvertFrom-Json
+            if($inspect.HostConfig.NetworkMode -ne 'none' -or @($inspect.Mounts).Count -ne 0){throw 'Container network/mount boundary'}
+            $r.network_mode=$inspect.HostConfig.NetworkMode
+            $r.mount_count=@($inspect.Mounts).Count
+            $log=& docker start -a $cid 2>&1|Out-String
+            $rc=$LASTEXITCODE
+            $log|Set-Content -LiteralPath (Join-Path $root 'guest.log') -Encoding utf8
+            $r.guest_exit=$rc
+            if($rc -ne 0){throw 'Isolated guest probe failed'}
+            $j=$log.Trim().Split([Environment]::NewLine)|Where-Object {$_.StartsWith('{')}|Select-Object -Last 1|ConvertFrom-Json
+            if($j.default_routes -ne 0 -or $j.active_adapters -ne 0 -or $j.loopback_passed -ne $true -or $j.external_tcp_denied -ne $true -or $j.transport_environment_present -ne $false){throw 'Guest isolation proof failed'}
+            $r.guest=$j;$r.passed=$true
+            Write-Host 'NETWORK_DISCONNECTED_CONTAINER_FEASIBILITY_PASS'
+          }catch{$r.error=$_.Exception.Message;Write-Host 'ISOLATION_FEASIBILITY_HOLD'}
+          finally{if($cid -match '^[a-f0-9]{64}$'){docker rm -f $cid 2>$null|Out-Null};$r|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $root 'receipt.json') -Encoding utf8}
+          exit 0
+      - name: Retain private isolation feasibility record
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-isolate'
+          $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+          $base="https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2/contents/staging/evidence/cr001-python-hosted/isolation-feasibility/$id"
+          foreach($f in Get-ChildItem -LiteralPath $root -File){
+            if($f.Length -gt 900000){throw 'Log bound'}
+            $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+            $body=@{message="evidence: isolation feasibility $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+            $uri="$base/$($f.Name)"
+            $null=Invoke-RestMethod -Method Put -Uri $uri -Headers $h -ContentType 'application/json' -Body $body
+            $q=Invoke-RestMethod -Uri "${uri}?ref=cr001-python-hosted-evidence-20261128" -Headers $h
+            if([Convert]::ToBase64String([Convert]::FromBase64String($q.content)) -ne $data){throw 'Readback mismatch'}
+          }
+          $r=Get-Content -LiteralPath (Join-Path $root 'receipt.json') -Raw|ConvertFrom-Json
+          if($r.passed -ne $true){exit 2}
+          Write-Host 'PRIVATE_ISOLATION_FEASIBILITY_RECEIPT_RETAINED'
