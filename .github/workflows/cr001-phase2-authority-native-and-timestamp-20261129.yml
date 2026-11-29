@@ -1,0 +1,105 @@
+name: CR001 Phase 2 separate native byte audit and HTTPS timestamp
+on:
+  push:
+    branches: [cr001-windows-python-preflight-20261128]
+    paths: ['.github/workflows/cr001-phase2-authority-native-and-timestamp-20261129.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  audit:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Fetch exact authority code and retained stage archive
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-p2-audit'
+          New-Item -ItemType Directory -Path $root|Out-Null
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+          if((Invoke-RestMethod -Uri $api -Headers $h).private -ne $true){throw 'Private boundary'}
+          function Fetch($name,$ref,$blob,$dest){
+            $r=Invoke-RestMethod -Uri "$api/contents/${name}?ref=$ref" -Headers $h
+            if($r.sha -ne $blob){throw 'Immutable blob mismatch'}
+            [IO.File]::WriteAllBytes($dest,[Convert]::FromBase64String($r.content))
+          }
+          Fetch 'staging/evidence/cr001-phase2/native_archive_audit_v1.py' 'f0ac831f1bd983c0abb415b143391dc8f44620b4' 'aff148a027b212e5feba22671a9f9c954159e43f' (Join-Path $root 'audit.py')
+          Fetch 'staging/evidence/cr001-phase2/timestamp_probe_v1.py' '2b8446f5f04ad2a2cfb3483a1a0d2aa0afa4ea7d' '0dcd3b6f21f24dbaa8b49f9028c58add76a80c77' (Join-Path $root 'timestamp.py')
+          $pins=@{'native-stage-receipt.json'='a19412796bc50eb790ddebc2d9d4cd9859dcfd15';'retention.json'='1d9aa9374c9b745108a9e1387e5670d3000e54b8';'signtool-receipt.json'='b1e3bf8ae88dce21899d87619aed982238b44a35';'stage-acceptance-receipt.json'='bd95f78bca0c81e155354a801fd1d48f12b4cb6c';'successor-acceptance.json'='3b1e83c58a55a5ca3a682f149085d226bdc5a460';'RUNTIME_PAYLOAD_MANIFEST.json'='614b3eabecccf0e58dfed75048ab550523b3e8fa';'native-support-layout.json'='7b10c9a20bbb2fc31c11f7eb3079fd953c8e9d07'}
+          foreach($n in $pins.Keys){Fetch "staging/evidence/cr001-phase2/native-stage/46275347070-1/$n" '1ef5e3372e6c80b14bed098ac247fa5665666c60' $pins[$n] (Join-Path $root $n)}
+          $h.Accept='application/octet-stream'
+          foreach($a in @(@{id=808747792;name='staged-runtime.zip';sha='6abe93ba7ac491ec838c542455340af24fbc9d84daf31ec391bccfeacb0ed6c6'},@{id=546192327;name='native.zip';sha='03a5148acf8f7b7d07d116ec76980162280aacbd3a3acf997522d3b028237350'})){
+            $p=Join-Path $root $a.name
+            Invoke-WebRequest -Uri "$api/releases/assets/$($a.id)" -Headers $h -OutFile $p -TimeoutSec 600
+            if((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.sha){throw 'Archive hash'}
+          }
+      - name: Run separate native archive audit and altered-byte negative control
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-p2-audit'
+          $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          & $py -I (Join-Path $root 'audit.py') $root
+          $rc=$LASTEXITCODE
+          $out=Join-Path $root 'out'
+          Move-Item -LiteralPath (Join-Path $out 'audit.json') -Destination (Join-Path $out 'positive.json')
+          $p=Join-Path $root 'staged-runtime.zip'
+          $good=Join-Path $root 'original-runtime.zip'
+          Move-Item -LiteralPath $p -Destination $good
+          Copy-Item -LiteralPath $good -Destination $p
+          try{
+            $f=[IO.File]::Open($p,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite)
+            try{$f.Position=100;$b=$f.ReadByte();$f.Position=100;$f.WriteByte([byte]($b -bxor 1))}finally{$f.Dispose()}
+            & $py -I (Join-Path $root 'audit.py') $root
+            $badrc=$LASTEXITCODE
+          }finally{Remove-Item -LiteralPath $p;Move-Item -LiteralPath $good -Destination $p}
+          Move-Item -LiteralPath (Join-Path $out 'audit.json') -Destination (Join-Path $out 'negative.json')
+          $j=Get-Content -LiteralPath (Join-Path $out 'positive.json') -Raw|ConvertFrom-Json
+          $n=Get-Content -LiteralPath (Join-Path $out 'negative.json') -Raw|ConvertFrom-Json
+          @{positive_exit=$rc;negative_exit=$badrc;passed=($rc -eq 0 -and $j.passed -eq $true -and $badrc -eq 2 -and $n.passed -eq $false -and $n.error -match 'archive identity');production_authorized=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $out 'controls.json') -Encoding utf8
+          exit 0
+      - name: Exercise public declared HTTPS timestamp service using only synthetic challenge
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$false
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-p2-audit'
+          $out=Join-Path $root 'out'
+          $t=Invoke-RestMethod -Uri 'https://api.github.com/repos/sigstore/root-signing/contents/targets/trusted_root.json?ref=7c3ca5d92ba91c779439e2220c393ad95a5ab70b' -Headers @{Accept='application/vnd.github+json'}
+          if($t.sha -ne 'effb0a19e6a0b3f69b3f0a2c72b5c2a02a0ddeea'){throw 'Official trust material mismatch'}
+          [IO.File]::WriteAllBytes((Join-Path $root 'trusted_root.json'),[Convert]::FromBase64String($t.content))
+          Copy-Item -LiteralPath (Join-Path $root 'trusted_root.json') -Destination $out
+          $openssl='C:\Program Files\Git\usr\bin\openssl.exe'
+          if(-not(Test-Path -LiteralPath $openssl)){throw 'OpenSSL not present'}
+          $py=Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.12.10/x64/python.exe'
+          & $py -I (Join-Path $root 'timestamp.py') $root $openssl
+          if($LASTEXITCODE -ne 0){Write-Host 'TIMESTAMP_QUALIFICATION_HOLD'}
+          exit 0
+      - name: Retain separate authority evidence privately
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        env:
+          NEXUS_SOURCE_TOKEN: ${{ secrets.NEXUS_CR001_HOSTED_TRANSPORT }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'cr001-p2-audit/out'
+          $id="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $api='https://api.github.com/repos/evansmusitu/mft-education-nexus-a10-staging2'
+          $h=@{Authorization="Bearer $env:NEXUS_SOURCE_TOKEN";Accept='application/vnd.github+json'}
+          foreach($f in Get-ChildItem -LiteralPath $root -File){
+            if($f.Length -gt 650000){throw 'Evidence size bound'}
+            $data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+            $uri="$api/contents/staging/evidence/cr001-phase2/native-authority-audit/$id/$($f.Name)"
+            $body=@{message="evidence: Phase 2 separate authority audit $id";branch='cr001-python-hosted-evidence-20261128';content=$data}|ConvertTo-Json -Compress
+            $w=Invoke-RestMethod -Uri $uri -Method Put -Headers $h -ContentType 'application/json' -Body $body
+            $b=Invoke-RestMethod -Uri "$api/git/blobs/$($w.content.sha)" -Headers $h
+            if([Convert]::ToBase64String([Convert]::FromBase64String($b.content)) -cne $data){throw 'Immutable readback mismatch'}
+          }
+          $j=Get-Content -LiteralPath (Join-Path $root 'controls.json') -Raw|ConvertFrom-Json
+          $t=Get-Content -LiteralPath (Join-Path $root 'timestamp-receipt.json') -Raw|ConvertFrom-Json
+          if($j.passed -ne $true -or $t.passed -ne $true){exit 2}
+          Write-Host 'PHASE2_NATIVE_ARCHIVE_AUDIT_AND_HTTPS_TIMESTAMP_PASS'
